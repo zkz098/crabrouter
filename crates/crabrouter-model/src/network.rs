@@ -574,10 +574,24 @@ impl DdnsConfig {
         if !self.enabled {
             return Ok(());
         }
-        if self.domain.trim().is_empty() {
-            return Err(ModelError::Validation(
-                "ddns.domain cannot be empty when DDNS is enabled".to_string(),
-            ));
+        crate::validation::validate_hostname(&self.domain, "ddns.domain")?;
+        if let Some(url) = self
+            .webhook_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            crate::validation::validate_http_url(url, "ddns.webhook_url", false)?;
+        }
+        for (val, field) in [
+            (self.username.as_deref(), "ddns.username"),
+            (self.token.as_deref(), "ddns.token"),
+            (self.zone_id.as_deref(), "ddns.zone_id"),
+            (self.record_id.as_deref(), "ddns.record_id"),
+        ] {
+            if let Some(v) = val {
+                crate::validation::validate_no_control_chars(v, field)?;
+            }
         }
         if self.interval_secs < 30 {
             return Err(ModelError::Validation(
@@ -661,11 +675,20 @@ impl AcmeConfig {
         if !self.enabled {
             return Ok(());
         }
-        if self.domain.trim().is_empty() || self.email.trim().is_empty() {
-            return Err(ModelError::Validation(
-                "acme.domain and acme.email are required when ACME is enabled".to_string(),
-            ));
+        crate::validation::validate_hostname(&self.domain, "acme.domain")?;
+        let email = self.email.trim();
+        crate::validation::validate_no_control_chars(email, "acme.email")?;
+        if email.is_empty()
+            || email.starts_with('-')
+            || email.chars().any(char::is_whitespace)
+            || !email.contains('@')
+        {
+            return Err(ModelError::Validation(format!(
+                "acme.email invalid value '{}'",
+                self.email
+            )));
         }
+        crate::validation::validate_http_url(&self.ca_directory, "acme.ca_directory", true)?;
         if self.renew_before_days == 0 {
             return Err(ModelError::Validation(
                 "acme.renew_before_days must be >= 1".to_string(),

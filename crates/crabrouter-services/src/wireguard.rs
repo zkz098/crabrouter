@@ -1,15 +1,21 @@
 use std::fmt::Write;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use crabrouter_model::RouterConfig;
+use crabrouter_model::{
+    RouterConfig, validate_ifname, validate_label, validate_no_control_chars, validate_wg_key_b64,
+};
 use serde::Serialize;
 use ts_rs::TS;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::{Result, ServiceError};
+
+static WG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export)]
@@ -44,11 +50,8 @@ pub fn derive_public_key(private_key_b64: &str) -> Result<String> {
 /// Renders `/etc/wireguard/<iface>.conf` compatible with `wg-quick` and `wg-quick@.service`.
 pub fn render_wg_quick_conf(cfg: &RouterConfig, private_key: &str) -> Result<String> {
     let wg = &cfg.wireguard;
-    if wg.interface.trim().is_empty() {
-        return Err(ServiceError::Render(
-            "wireguard.interface cannot be empty".to_string(),
-        ));
-    }
+    validate_ifname(&wg.interface, "wireguard.interface")?;
+    validate_no_control_chars(private_key, "wireguard.private_key")?;
 
     let mut out = String::new();
     let _ = writeln!(
@@ -68,11 +71,17 @@ pub fn render_wg_quick_conf(cfg: &RouterConfig, private_key: &str) -> Result<Str
     }
 
     for peer in &wg.peers {
-        let _ = writeln!(out, "\n# Peer: {}", peer.name);
+        validate_label(&peer.name, "wireguard.peer.name")?;
+        validate_wg_key_b64(&peer.public_key, "wireguard.peer.public_key")?;
+        for cidr in &peer.allowed_ips {
+            validate_no_control_chars(cidr, "wireguard.peer.allowed_ips")?;
+        }
+        let _ = writeln!(out, "\n# Peer: {}", peer.name.trim());
         out.push_str("[Peer]\n");
         let _ = writeln!(out, "PublicKey = {}", peer.public_key.trim());
         let _ = writeln!(out, "AllowedIPs = {}", peer.allowed_ips.join(", "));
         if let Some(endpoint) = peer.endpoint.as_deref().filter(|s| !s.trim().is_empty()) {
+            validate_no_control_chars(endpoint, "wireguard.peer.endpoint")?;
             let _ = writeln!(out, "Endpoint = {}", endpoint.trim());
         }
         if let Some(keepalive) = peer.persistent_keepalive {
@@ -88,7 +97,13 @@ pub fn render_wg_quick_conf(cfg: &RouterConfig, private_key: &str) -> Result<Str
 /// `<wg_dir>/<iface>.conf` atomically, and returns the derived server public key.
 pub fn sync_wireguard_files(cfg: &RouterConfig, wg_dir: &Path) -> Result<String> {
     fs::create_dir_all(wg_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(wg_dir, fs::Permissions::from_mode(0o700));
+    }
     let iface = cfg.wireguard.interface.trim();
+    validate_ifname(iface, "wireguard.interface")?;
 
     let private_key = if let Some(explicit) = cfg
         .wireguard
@@ -117,13 +132,19 @@ pub fn sync_wireguard_files(cfg: &RouterConfig, wg_dir: &Path) -> Result<String>
 }
 
 fn write_secret_file(path: &Path, content: &str) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, content)?;
+    let seq = WG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("wg");
+    let tmp = path.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
     fs::rename(&tmp, path)?;
     Ok(())
 }

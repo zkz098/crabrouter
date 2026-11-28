@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::{ModelError, Result};
+use crate::validation::{validate_identifier, validate_no_control_chars, validate_socket_addr_str};
 
 /// `CrowdSec` behavior-based IPS & collaborative threat intelligence configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -59,20 +60,20 @@ impl CrowdSecConfig {
         if !self.enabled {
             return Ok(());
         }
-        if self.lapi_listen.trim().is_empty() {
-            return Err(ModelError::Validation(
-                "crowdsec.lapi_listen cannot be empty when CrowdSec is enabled".to_string(),
-            ));
-        }
+        validate_socket_addr_str(&self.lapi_listen, "crowdsec.lapi_listen")?;
         if self.update_frequency_secs < 5 {
             return Err(ModelError::Validation(
                 "crowdsec.update_frequency_secs must be >= 5".to_string(),
             ));
         }
-        if self.ban_duration.trim().is_empty() {
-            return Err(ModelError::Validation(
-                "crowdsec.ban_duration cannot be empty".to_string(),
-            ));
+        validate_identifier(&self.ban_duration, "crowdsec.ban_duration")?;
+        for col in &self.collections {
+            validate_no_control_chars(col, "crowdsec.collections")?;
+            if col.trim().is_empty() || col.chars().any(char::is_whitespace) {
+                return Err(ModelError::Validation(format!(
+                    "crowdsec.collections invalid entry '{col}'"
+                )));
+            }
         }
         for entry in &self.whitelist_cidrs {
             let trimmed = entry.trim();

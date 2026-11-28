@@ -65,11 +65,11 @@ jobs:
             dosfstools e2fsprogs btrfs-progs cryptsetup-bin cpio kmod zstd xz-utils \
             python3-pefile python3-cryptography python3-pip uidmap \
             ovmf qemu-system-x86 qemu-utils xorriso mtools debian-archive-keyring
-          KEYRING_DEB="$(curl -fsSL http://deb.debian.org/debian/pool/main/d/debian-archive-keyring/ | grep -oE 'debian-archive-keyring_[0-9.+~a-zA-Z-]+_all\.deb' | sort -V | tail -n 1)"
-          if [[ -n "$KEYRING_DEB" ]]; then
-            curl -fsSL "http://deb.debian.org/debian/pool/main/d/debian-archive-keyring/$KEYRING_DEB" -o /tmp/debian-archive-keyring.deb
-            sudo dpkg -i /tmp/debian-archive-keyring.deb
-          fi
+          KEYRING_DEB="debian-archive-keyring_2025.1_all.deb"
+          KEYRING_SHA256="9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac"
+          curl -fsSL "https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/${KEYRING_DEB}" -o /tmp/debian-archive-keyring.deb
+          echo "${KEYRING_SHA256}  /tmp/debian-archive-keyring.deb" | sha256sum -c -
+          sudo dpkg -i /tmp/debian-archive-keyring.deb
           sudo pip3 install --break-system-packages --upgrade "git+https://github.com/systemd/mkosi.git@v27.1"
           sudo ln -sf /usr/local/bin/mkosi /usr/bin/mkosi
           mkosi --version

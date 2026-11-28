@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::{ModelError, Result};
+use crate::validation::{validate_identifier, validate_ifname_pattern, validate_label};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, TS)]
 #[serde(rename_all = "snake_case")]
@@ -165,9 +166,22 @@ impl Default for FirewallConfig {
 
 impl FirewallConfig {
     pub fn validate(&self) -> Result<()> {
-        let zone_names: HashSet<&str> = self.zones.iter().map(|z| z.name.as_str()).collect();
+        let mut zone_names: HashSet<&str> = HashSet::new();
+        for zone in &self.zones {
+            validate_identifier(&zone.name, "firewall.zones.name")?;
+            if !zone_names.insert(zone.name.as_str()) {
+                return Err(ModelError::Validation(format!(
+                    "duplicate firewall zone '{}'",
+                    zone.name
+                )));
+            }
+            for iface in &zone.interfaces {
+                validate_ifname_pattern(iface, "firewall.zones.interfaces")?;
+            }
+        }
 
         for rule in &self.rules {
+            validate_label(&rule.name, "firewall.rules.name")?;
             if !zone_names.contains(rule.src_zone.as_str()) {
                 return Err(ModelError::Validation(format!(
                     "firewall rule '{}' references unknown src_zone '{}'",
@@ -190,7 +204,7 @@ impl FirewallConfig {
         }
 
         for fwd in &self.port_forwards {
-            validate_port_forward(fwd)?;
+            validate_port_forward(fwd, &zone_names)?;
         }
 
         if self.ipv6_nat_mode == Ipv6NatMode::Nptv6 {
@@ -203,7 +217,20 @@ impl FirewallConfig {
     }
 }
 
-fn validate_port_forward(fwd: &PortForwardRule) -> Result<()> {
+fn validate_port_forward(fwd: &PortForwardRule, zone_names: &HashSet<&str>) -> Result<()> {
+    validate_label(&fwd.name, "firewall.port_forwards.name")?;
+    if !zone_names.contains(fwd.src_zone.as_str()) {
+        return Err(ModelError::Validation(format!(
+            "port forward '{}' references unknown src_zone '{}'",
+            fwd.name, fwd.src_zone
+        )));
+    }
+    if matches!(fwd.proto, TransportProto::Icmp | TransportProto::Any) {
+        return Err(ModelError::Validation(format!(
+            "port forward '{}' proto must be tcp, udp, or tcp_udp",
+            fwd.name
+        )));
+    }
     if fwd.external_port == 0 || fwd.internal_port == 0 {
         return Err(ModelError::Validation(format!(
             "port forward '{}' ports must be non-zero",

@@ -263,10 +263,14 @@ pub(super) fn write_wireguard_forward_rules(out: &mut String, cfg: &RouterConfig
         out,
         "        iifname \"{iface}\" accept comment \"wireguard-fwd-in\""
     );
-    let _ = writeln!(
-        out,
-        "        oifname \"{iface}\" accept comment \"wireguard-fwd-out\""
-    );
+    let lan_ifaces = collect_lan_interfaces(cfg);
+    if !lan_ifaces.is_empty() {
+        let lan_set = format_iface_set(&lan_ifaces);
+        let _ = writeln!(
+            out,
+            "        iifname {lan_set} oifname \"{iface}\" accept comment \"wireguard-fwd-out\""
+        );
+    }
 }
 
 pub(super) fn write_wireguard_postrouting_rules(

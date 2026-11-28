@@ -572,10 +572,15 @@ fn sync_xdp_guard(bpf: &mut Ebpf, cfg: &RouterConfig, ifaces: &[String]) -> Resu
 }
 
 fn sync_fast_forward_cfg(bpf: &mut Ebpf, enabled: bool) -> Result<()> {
+    if enabled {
+        tracing::warn!(
+            "ebpf.fast_forward_enabled requested, but L3 fast-path offload is handled by nftables flowtable (post-NAT/firewall); keeping tc bpf_redirect disabled"
+        );
+    }
     if let Some(map) = bpf.map_mut("FAST_FWD_CFG") {
         let mut arr = Array::<_, u32>::try_from(map)
             .map_err(|e| NetError::Apply(format!("FAST_FWD_CFG open failed: {e}")))?;
-        arr.set(0, &u32::from(enabled), 0)
+        arr.set(0, &0u32, 0)
             .map_err(|e| NetError::Apply(format!("FAST_FWD_CFG set failed: {e}")))?;
     }
     Ok(())

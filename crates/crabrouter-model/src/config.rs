@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,12 @@ use crate::network::{
 };
 use crate::nic_tuning::{NicTuningConfig, validate_nic_tuning};
 use crate::upnp::UpnpConfig;
+use crate::validation::{
+    validate_hostname, validate_identifier, validate_ifname, validate_lan_ula_cidr,
+    validate_no_control_chars, validate_policy_rule_fields, validate_static_lease_fields,
+    validate_static_route_fields, validate_system_fields, validate_wg_key_b64,
+    validate_wg_peer_fields,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -240,11 +246,12 @@ impl Default for RouterConfig {
 
 impl RouterConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.system.hostname.trim().is_empty() {
-            return Err(ModelError::Validation(
-                "system.hostname cannot be empty".to_string(),
-            ));
-        }
+        validate_system_fields(
+            &self.system.hostname,
+            &self.system.timezone,
+            &self.system.ota_update_url,
+            &self.system.ntp_servers,
+        )?;
         if self.dns.crabdns_port == self.dns.dnsmasq_dns_port {
             return Err(ModelError::Validation(
                 "crabdns_port and dnsmasq_dns_port must be distinct to prevent DNS loops"
@@ -279,10 +286,21 @@ impl RouterConfig {
     fn validate_wans(&self) -> Result<()> {
         let mut names = HashSet::new();
         for wan in &self.wans {
-            if wan.name.trim().is_empty() || wan.device.trim().is_empty() {
-                return Err(ModelError::Validation(
-                    "WAN name and device cannot be empty".to_string(),
-                ));
+            validate_identifier(&wan.name, "wan.name")?;
+            validate_ifname(&wan.device, "wan.device")?;
+            if let Some(user) = wan.pppoe_username.as_deref() {
+                validate_no_control_chars(user, "wan.pppoe_username")?;
+            }
+            if let Some(pass) = wan.pppoe_password.as_deref() {
+                validate_no_control_chars(pass, "wan.pppoe_password")?;
+            }
+            if let Some(parent) = wan
+                .macvlan_parent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                validate_ifname(parent, "wan.macvlan_parent")?;
             }
             if !names.insert(wan.name.as_str()) {
                 return Err(ModelError::Validation(format!(
@@ -365,82 +383,70 @@ impl RouterConfig {
         }
         let mut bridges = HashSet::new();
         for lan in &self.lans {
-            if lan.bridge.trim().is_empty() {
-                return Err(ModelError::Validation(format!(
-                    "LAN '{}' bridge name cannot be empty",
-                    lan.name
-                )));
-            }
-            if !bridges.insert(lan.bridge.as_str()) {
-                return Err(ModelError::Validation(format!(
-                    "duplicate LAN bridge '{}'",
-                    lan.bridge
-                )));
-            }
-            if lan.ports.iter().any(|p| p.trim() == lan.bridge.trim()) {
-                return Err(ModelError::Validation(format!(
-                    "LAN '{}' ports cannot include its own bridge '{}'",
-                    lan.name, lan.bridge
-                )));
-            }
-            let net: IpNet = lan.cidr.parse().map_err(|e| {
-                ModelError::Validation(format!("LAN '{}' invalid cidr: {e}", lan.name))
-            })?;
-            if matches!(net, IpNet::V4(v4) if v4.prefix_len() >= 31) {
-                return Err(ModelError::Validation(format!(
-                    "LAN '{}' IPv4 prefix must allow host addresses (< /31)",
-                    lan.name
-                )));
-            }
-            for lease in &lan.static_leases {
-                if !is_valid_mac(&lease.mac) {
-                    return Err(ModelError::Validation(format!(
-                        "LAN '{}' static lease '{}' invalid MAC '{}'",
-                        lan.name, lease.name, lease.mac
-                    )));
-                }
-                lease.ip.parse::<Ipv4Addr>().map_err(|e| {
-                    ModelError::Validation(format!(
-                        "LAN '{}' static lease '{}' invalid IPv4 '{}': {e}",
-                        lan.name, lease.name, lease.ip
-                    ))
-                })?;
-            }
-            validate_dhcp_custom_options(&lan.name, &lan.custom_options)?;
-            if let Some(ula) = lan
-                .ipv6_ula_cidr
+            self.validate_single_lan(lan, &mut bridges)?;
+        }
+        self.validate_ipv6_subnet_ids()?;
+        Ok(())
+    }
+
+    fn validate_single_lan<'a>(
+        &self,
+        lan: &'a LanConfig,
+        bridges: &mut HashSet<&'a str>,
+    ) -> Result<()> {
+        validate_identifier(&lan.name, "lan.name")?;
+        validate_ifname(&lan.bridge, "lan.bridge")?;
+        validate_hostname(&lan.domain, "lan.domain")?;
+        for port in &lan.ports {
+            validate_ifname(port, "lan.ports")?;
+        }
+        if !bridges.insert(lan.bridge.as_str()) {
+            return Err(ModelError::Validation(format!(
+                "duplicate LAN bridge '{}'",
+                lan.bridge
+            )));
+        }
+        if lan.ports.iter().any(|p| p.trim() == lan.bridge.trim()) {
+            return Err(ModelError::Validation(format!(
+                "LAN '{}' ports cannot include its own bridge '{}'",
+                lan.name, lan.bridge
+            )));
+        }
+        let net: IpNet = lan
+            .cidr
+            .parse()
+            .map_err(|e| ModelError::Validation(format!("LAN '{}' invalid cidr: {e}", lan.name)))?;
+        if matches!(net, IpNet::V4(v4) if v4.prefix_len() >= 31) {
+            return Err(ModelError::Validation(format!(
+                "LAN '{}' IPv4 prefix must allow host addresses (< /31)",
+                lan.name
+            )));
+        }
+        for lease in &lan.static_leases {
+            validate_static_lease_fields(
+                &lan.name,
+                &lease.name,
+                &lease.mac,
+                &lease.ip,
+                lease.hostname.as_deref(),
+                is_valid_mac(&lease.mac),
+            )?;
+        }
+        validate_dhcp_custom_options(&lan.name, &lan.custom_options)?;
+        validate_lan_ula_cidr(&lan.name, lan.ipv6_ula_cidr.as_deref())?;
+        if lan.ipv6_mode == Ipv6LanMode::Relay
+            && let Some(wan_ref) = lan
+                .ipv6_relay_wan
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                let ula_net: ipnet::Ipv6Net = ula.parse().map_err(|e| {
-                    ModelError::Validation(format!(
-                        "LAN '{}' invalid ipv6_ula_cidr '{}': {e}",
-                        lan.name, ula
-                    ))
-                })?;
-                if ula_net.prefix_len() > 64 {
-                    return Err(ModelError::Validation(format!(
-                        "LAN '{}' ipv6_ula_cidr '{}' prefix length must be <= 64 for SLAAC/RA",
-                        lan.name, ula
-                    )));
-                }
-            }
-            if lan.ipv6_mode == Ipv6LanMode::Relay
-                && let Some(wan_ref) = lan
-                    .ipv6_relay_wan
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                && !self.wans.iter().any(|w| w.name == wan_ref)
-            {
-                return Err(ModelError::Validation(format!(
-                    "LAN '{}' ipv6_relay_wan '{wan_ref}' references unknown WAN",
-                    lan.name
-                )));
-            }
+            && !self.wans.iter().any(|w| w.name == wan_ref)
+        {
+            return Err(ModelError::Validation(format!(
+                "LAN '{}' ipv6_relay_wan '{wan_ref}' references unknown WAN",
+                lan.name
+            )));
         }
-        self.validate_ipv6_subnet_ids()?;
         Ok(())
     }
 
@@ -475,11 +481,7 @@ impl RouterConfig {
     fn validate_vlans(&self) -> Result<()> {
         let mut seen = HashSet::new();
         for vlan in &self.vlans {
-            if vlan.parent.trim().is_empty() {
-                return Err(ModelError::Validation(
-                    "VLAN parent interface cannot be empty".to_string(),
-                ));
-            }
+            validate_ifname(&vlan.parent, "vlan.parent")?;
             if !(1..=4094).contains(&vlan.id) {
                 return Err(ModelError::Validation(format!(
                     "VLAN ID {} on '{}' out of valid range 1..=4094",
@@ -518,12 +520,7 @@ impl RouterConfig {
                 )));
             }
             let name = pin.name.trim();
-            if name.is_empty() || name.len() > 15 || name.contains(char::is_whitespace) {
-                return Err(ModelError::Validation(format!(
-                    "interface pin invalid target name '{}'",
-                    pin.name
-                )));
-            }
+            validate_ifname(name, "interface_pins.name")?;
             if !macs.insert(pin.mac.to_ascii_lowercase()) {
                 return Err(ModelError::Validation(format!(
                     "duplicate interface pin MAC '{}'",
@@ -542,51 +539,44 @@ impl RouterConfig {
 
     fn validate_routing(&self) -> Result<()> {
         for route in &self.routes {
-            route.destination.parse::<IpNet>().map_err(|e| {
-                ModelError::Validation(format!("static route invalid destination: {e}"))
-            })?;
-            if let Some(gw) = route.gateway.as_deref() {
-                gw.parse::<IpAddr>().map_err(|e| {
-                    ModelError::Validation(format!("static route invalid gateway: {e}"))
-                })?;
-            }
-            if route.gateway.is_none() && route.device.as_deref().is_none_or(str::is_empty) {
-                return Err(ModelError::Validation(format!(
-                    "static route '{}' must specify gateway or device",
-                    route.destination
-                )));
-            }
+            validate_static_route_fields(
+                &route.destination,
+                route.gateway.as_deref(),
+                route.device.as_deref(),
+            )?;
         }
         for rule in &self.policy_rules {
-            if rule.table_id == 0 {
-                return Err(ModelError::Validation(
-                    "policy rule table_id must be > 0".to_string(),
-                ));
-            }
-            if let Some(src) = rule.src.as_deref() {
-                src.parse::<IpNet>().map_err(|e| {
-                    ModelError::Validation(format!("policy rule invalid src prefix: {e}"))
-                })?;
-            }
-            if let Some(dst) = rule.dst.as_deref() {
-                dst.parse::<IpNet>().map_err(|e| {
-                    ModelError::Validation(format!("policy rule invalid dst prefix: {e}"))
-                })?;
-            }
+            validate_policy_rule_fields(rule.table_id, rule.src.as_deref(), rule.dst.as_deref())?;
         }
         Ok(())
     }
 
     fn validate_wireguard(&self) -> Result<()> {
+        let iface = self.wireguard.interface.trim();
+        if self.wireguard.enabled || !iface.is_empty() {
+            validate_ifname(iface, "wireguard.interface")?;
+        }
+        if let Some(key) = self
+            .wireguard
+            .private_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_wg_key_b64(key, "wireguard.private_key")?;
+        }
         if self.wireguard.enabled {
-            if self.wireguard.interface.trim().is_empty() {
-                return Err(ModelError::Validation(
-                    "wireguard.interface cannot be empty when enabled".to_string(),
-                ));
-            }
             self.wireguard.address_cidr.parse::<IpNet>().map_err(|e| {
                 ModelError::Validation(format!("wireguard invalid address_cidr: {e}"))
             })?;
+        }
+        for peer in &self.wireguard.peers {
+            validate_wg_peer_fields(
+                &peer.name,
+                &peer.public_key,
+                &peer.allowed_ips,
+                peer.endpoint.as_deref(),
+            )?;
         }
         Ok(())
     }
@@ -595,12 +585,7 @@ impl RouterConfig {
         let mut seen = HashSet::new();
         for item in &self.qos.interfaces {
             let iface = item.interface.trim();
-            if iface.is_empty() || iface.len() > 15 || iface.contains(char::is_whitespace) {
-                return Err(ModelError::Validation(format!(
-                    "QoS invalid interface name '{}'",
-                    item.interface
-                )));
-            }
+            validate_ifname(iface, "qos.interfaces.interface")?;
             if !seen.insert(iface) {
                 return Err(ModelError::Validation(format!(
                     "duplicate QoS configuration for interface '{iface}'"

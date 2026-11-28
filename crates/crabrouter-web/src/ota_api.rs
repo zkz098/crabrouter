@@ -29,8 +29,12 @@ static OTA_UPLOAD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 pub struct OtaApplyRequest {
     pub source_url: Option<String>,
     pub staged_file: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_verify_signature")]
     pub verify_signature: bool,
+}
+
+const fn default_verify_signature() -> bool {
+    true
 }
 
 pub async fn ota_status(

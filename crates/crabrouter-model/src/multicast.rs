@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::{ModelError, Result};
+use crate::validation::validate_ifname;
 
 /// Cross-VLAN mDNS / Bonjour reflection configuration (`avahi-daemon`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, TS)]
@@ -27,12 +28,7 @@ impl MdnsConfig {
             return Ok(());
         }
         for iface in &self.interfaces {
-            let trimmed = iface.trim();
-            if trimmed.is_empty() || trimmed.len() > 15 {
-                return Err(ModelError::Validation(format!(
-                    "mdns interface '{iface}' must be 1..=15 characters"
-                )));
-            }
+            validate_ifname(iface, "mdns.interfaces")?;
         }
         Ok(())
     }
@@ -88,19 +84,10 @@ impl IptvConfig {
             return Ok(());
         }
         let up = self.upstream_interface.trim();
-        if up.is_empty() || up.len() > 15 {
-            return Err(ModelError::Validation(
-                "iptv.upstream_interface must be 1..=15 characters when IPTV is enabled"
-                    .to_string(),
-            ));
-        }
+        validate_ifname(up, "iptv.upstream_interface")?;
         for iface in &self.downstream_interfaces {
             let trimmed = iface.trim();
-            if trimmed.is_empty() || trimmed.len() > 15 {
-                return Err(ModelError::Validation(format!(
-                    "iptv downstream interface '{iface}' must be 1..=15 characters"
-                )));
-            }
+            validate_ifname(trimmed, "iptv.downstream_interfaces")?;
             if trimmed == up {
                 return Err(ModelError::Validation(format!(
                     "iptv downstream interface '{iface}' cannot equal upstream_interface"

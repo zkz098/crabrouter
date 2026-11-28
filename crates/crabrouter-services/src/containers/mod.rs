@@ -4,7 +4,7 @@ pub mod dry_run;
 pub mod socket;
 
 use std::future::Future;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 
 use crabrouter_model::{
@@ -160,9 +160,9 @@ pub fn validate_bind_mount_source(cfg: &ContainerConfig, source: &str) -> Result
     }
 
     if trimmed.starts_with('/') {
-        if trimmed.chars().any(char::is_whitespace) {
+        if trimmed.chars().any(char::is_whitespace) || trimmed.contains(':') {
             return Err(ServiceError::Render(format!(
-                "bind mount source '{trimmed}' cannot contain whitespace"
+                "bind mount source '{trimmed}' cannot contain whitespace or ':'"
             )));
         }
         let path = Path::new(trimmed);
@@ -174,10 +174,16 @@ pub fn validate_bind_mount_source(cfg: &ContainerConfig, source: &str) -> Result
                 "bind mount source '{trimmed}' cannot contain relative path segments"
             )));
         }
-        let allowed = cfg
-            .allowed_volume_roots
-            .iter()
-            .any(|root| path.starts_with(Path::new(root)));
+        let resolved_source = resolve_with_deepest_ancestor(path);
+        let allowed = cfg.allowed_volume_roots.iter().any(|root| {
+            let root_path = Path::new(root);
+            let canonical_root =
+                std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
+            resolved_source.starts_with(&canonical_root)
+                || path.starts_with(root_path)
+                    && canonical_root == root_path
+                    && !resolved_source_escapes(&resolved_source, &canonical_root, path)
+        });
         if !allowed {
             return Err(ServiceError::Render(format!(
                 "bind mount source '{trimmed}' is outside allowed_volume_roots"
@@ -200,6 +206,31 @@ pub fn validate_bind_mount_source(cfg: &ContainerConfig, source: &str) -> Result
         )));
     }
     Ok(())
+}
+
+/// Resolves symlinks on the deepest existing ancestor of `path` and appends the non-existent suffix.
+fn resolve_with_deepest_ancestor(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix.push(name);
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+fn resolved_source_escapes(resolved: &Path, canonical_root: &Path, _original: &Path) -> bool {
+    !resolved.starts_with(canonical_root)
 }
 
 pub fn validate_container_create(
@@ -231,6 +262,15 @@ pub fn validate_container_create(
     }
 
     for port in &req.ports {
+        if let Some(ip) = port
+            .host_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ip.parse::<std::net::IpAddr>()
+                .map_err(|e| ServiceError::Render(format!("invalid port host_ip '{ip}': {e}")))?;
+        }
         if port.container_port == 0 {
             return Err(ServiceError::Render(
                 "container_port must be non-zero".to_string(),
@@ -250,6 +290,8 @@ pub fn validate_container_create(
         let target = mount.target.trim();
         if !target.starts_with('/')
             || target == "/"
+            || target.contains(':')
+            || target.chars().any(|c| c.is_control() || c.is_whitespace())
             || Path::new(target)
                 .components()
                 .any(|c| matches!(c, Component::ParentDir))

@@ -21,6 +21,8 @@ pub type Result<T> = std::result::Result<T, NetError>;
 
 #[derive(Debug, Error)]
 pub enum NetError {
+    #[error("validation failed: {0}")]
+    Model(#[from] crabrouter_model::ModelError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("network apply error: {0}")]

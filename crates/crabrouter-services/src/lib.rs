@@ -23,6 +23,8 @@ pub type Result<T> = std::result::Result<T, ServiceError>;
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
+    #[error("validation failed: {0}")]
+    Model(#[from] crabrouter_model::ModelError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("config render error: {0}")]

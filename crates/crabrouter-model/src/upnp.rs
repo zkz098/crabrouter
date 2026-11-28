@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::{ModelError, Result};
+use crate::validation::validate_ifname;
 
 /// Configuration for `UPnP` IGD / NAT-PMP / PCP dynamic port mapping (`miniupnpd`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -67,6 +68,17 @@ impl UpnpConfig {
                 "upnp port range {}..={} must satisfy 1 <= min <= max",
                 self.min_ext_port, self.max_ext_port
             )));
+        }
+        if let Some(wan_iface) = self
+            .wan_interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_ifname(wan_iface, "upnp.wan_interface")?;
+        }
+        for iface in &self.lan_interfaces {
+            validate_ifname(iface, "upnp.lan_interfaces")?;
         }
         if self.lease_duration_secs < 60 {
             return Err(ModelError::Validation(

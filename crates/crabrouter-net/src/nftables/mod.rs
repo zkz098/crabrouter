@@ -1,14 +1,14 @@
 mod extensions;
+mod port_forward;
 #[cfg(test)]
 mod tests;
 
 use extensions::{
     collect_lan_interfaces, write_crowdsec_drop_rules, write_crowdsec_sets,
-    write_iptv_forward_rules, write_iptv_input_rules, write_ipv6_nat_postrouting,
-    write_ipv6_nat_prerouting, write_mangle_bypass_nets, write_mdns_input_rules,
-    write_modem_bridge_postrouting, write_wireguard_forward_rules, write_wireguard_input_rules,
-    write_wireguard_postrouting_rules,
+    write_iptv_forward_rules, write_iptv_input_rules, write_mangle_bypass_nets,
+    write_mdns_input_rules, write_wireguard_forward_rules, write_wireguard_input_rules,
 };
+use port_forward::{write_postrouting_chain, write_prerouting_chain};
 
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -259,6 +259,7 @@ fn write_forward_chain(out: &mut String, cfg: &RouterConfig, has_flowtable: bool
     );
     write_syn_flood_guard(out, cfg, "forward");
     write_crowdsec_drop_rules(out, cfg);
+    out.push_str("        ct status dnat accept\n");
     write_iptv_forward_rules(out, cfg);
     if cfg.lans.iter().any(|l| l.ipv6_mode == Ipv6LanMode::Relay) {
         out.push_str("        meta l4proto ipv6-icmp accept comment \"ipv6-relay-ndp\"\n");
@@ -276,7 +277,6 @@ fn write_forward_chain(out: &mut String, cfg: &RouterConfig, has_flowtable: bool
     for zone in &cfg.firewall.zones {
         write_zone_verdict(out, zone, "iifname", zone.forward);
     }
-    out.push_str("        ct status dnat accept\n");
     out.push_str("    }\n\n");
 }
 
@@ -309,10 +309,29 @@ fn write_container_forward_rules(out: &mut String, cfg: &RouterConfig) {
         return;
     }
     let iface_set = format_iface_set(&ifaces);
-    let _ = writeln!(
-        out,
-        "        iifname {iface_set} oifname {iface_set} accept comment \"container-intra\""
-    );
+    let lan_ifaces = collect_lan_interfaces(cfg);
+    let lan_guard = if lan_ifaces.is_empty() {
+        String::new()
+    } else {
+        format!(" iifname != {}", format_iface_set(&lan_ifaces))
+    };
+
+    if !cfg.containers.allow_lan_access && !lan_ifaces.is_empty() {
+        let lan_set = format_iface_set(&lan_ifaces);
+        let _ = writeln!(
+            out,
+            "        iifname {iface_set} iifname != {lan_set} oifname {lan_set} drop comment \"container-deny-lan\""
+        );
+        let _ = writeln!(
+            out,
+            "        iifname {iface_set} iifname != {lan_set} oifname {iface_set} oifname != {lan_set} accept comment \"container-intra\""
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "        iifname {iface_set} oifname {iface_set} accept comment \"container-intra\""
+        );
+    }
 
     if cfg.containers.allow_wan_access {
         let wan_ifaces = collect_wan_ifaces(cfg);
@@ -320,24 +339,21 @@ fn write_container_forward_rules(out: &mut String, cfg: &RouterConfig) {
             let wan_set = format_iface_set(&wan_ifaces);
             let _ = writeln!(
                 out,
-                "        iifname {iface_set} oifname {wan_set} accept comment \"container-to-wan\""
+                "        iifname {iface_set}{lan_guard} oifname {wan_set} accept comment \"container-to-wan\""
             );
         }
     }
 
-    if cfg.containers.allow_lan_access {
-        let lan_ifaces: Vec<String> = cfg.lans.iter().map(|l| l.bridge.clone()).collect();
-        if !lan_ifaces.is_empty() {
-            let lan_set = format_iface_set(&lan_ifaces);
-            let _ = writeln!(
-                out,
-                "        iifname {iface_set} oifname {lan_set} accept comment \"container-to-lan\""
-            );
-        }
+    if cfg.containers.allow_lan_access && !lan_ifaces.is_empty() {
+        let lan_set = format_iface_set(&lan_ifaces);
+        let _ = writeln!(
+            out,
+            "        iifname {iface_set} oifname {lan_set} accept comment \"container-to-lan\""
+        );
     }
 }
 
-fn collect_wan_ifaces(cfg: &RouterConfig) -> Vec<String> {
+pub(super) fn collect_wan_ifaces(cfg: &RouterConfig) -> Vec<String> {
     if let Some(wan_zone) = cfg.firewall.zones.iter().find(|z| z.name == "wan")
         && !wan_zone.interfaces.is_empty()
     {
@@ -497,6 +513,7 @@ fn write_mangle_prerouting_chain(
     out.push_str("        fib daddr type local return\n");
     write_mangle_bypass_nets(out, cfg);
     out.push_str("        ct mark != 0 meta mark set ct mark return\n");
+    out.push_str("        meta mark != 0 ct mark set meta mark return\n");
 
     if cfg.multi_wan.mode == MultiWanMode::Failover || candidates.len() == 1 {
         let mark = candidates[0].0;
@@ -562,148 +579,6 @@ const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     a
 }
 
-fn write_prerouting_chain(out: &mut String, cfg: &RouterConfig) {
-    out.push_str(
-        "    chain prerouting {\n\
-         \x20       type nat hook prerouting priority dstnat; policy accept;\n",
-    );
-    let (lan_ifaces, lan_router_ips, _) = collect_lan_v4_info(cfg);
-    for rule in &cfg.firewall.port_forwards {
-        if !rule.enabled {
-            continue;
-        }
-        let Some(zone) = cfg.firewall.zones.iter().find(|z| z.name == rule.src_zone) else {
-            continue;
-        };
-        if zone.interfaces.is_empty() {
-            continue;
-        }
-        let ifaces = format_iface_set(&zone.interfaces);
-        let protos = port_forward_protos(rule.proto);
-        let (ext_expr, int_expr) = format_port_forward_ranges(rule);
-        for proto in &protos {
-            let _ = writeln!(
-                out,
-                "        iifname {ifaces} {proto} dport {ext_expr} dnat to {}:{int_expr} comment \"{}\"",
-                rule.dest_ip, rule.name
-            );
-        }
-        if cfg.firewall.nat_loopback
-            && rule.reflection
-            && !lan_ifaces.is_empty()
-            && !lan_router_ips.is_empty()
-        {
-            let lan_set = format_iface_set(&lan_ifaces);
-            let router_ip_set = format_addr_set(&lan_router_ips);
-            for proto in &protos {
-                let _ = writeln!(
-                    out,
-                    "        iifname {lan_set} ip daddr != {router_ip_set} fib daddr type local {proto} dport {ext_expr} dnat to {}:{int_expr} comment \"hairpin:{}\"",
-                    rule.dest_ip, rule.name
-                );
-            }
-        }
-    }
-    write_ipv6_nat_prerouting(out, cfg);
-    out.push_str("    }\n\n");
-}
-
-fn write_postrouting_chain(out: &mut String, cfg: &RouterConfig) {
-    out.push_str(
-        "    chain postrouting {\n\
-         \x20       type nat hook postrouting priority srcnat; policy accept;\n",
-    );
-    for zone in &cfg.firewall.zones {
-        if zone.masquerade && !zone.interfaces.is_empty() {
-            let ifaces = format_iface_set(&zone.interfaces);
-            let _ = writeln!(out, "        meta nfproto ipv4 oifname {ifaces} masquerade");
-        }
-    }
-    write_ipv6_nat_postrouting(out, cfg);
-    write_modem_bridge_postrouting(out, cfg);
-    write_wireguard_postrouting_rules(out, cfg, &collect_wan_ifaces(cfg));
-    write_hairpin_postrouting(out, cfg);
-    out.push_str("    }\n");
-}
-
-fn write_hairpin_postrouting(out: &mut String, cfg: &RouterConfig) {
-    if !cfg.firewall.nat_loopback {
-        return;
-    }
-    let (lan_ifaces, _, lan_nets) = collect_lan_v4_info(cfg);
-    if lan_ifaces.is_empty() || lan_nets.is_empty() {
-        return;
-    }
-    let lan_set = format_iface_set(&lan_ifaces);
-    let net_set = format_addr_set(&lan_nets);
-    for rule in &cfg.firewall.port_forwards {
-        if !rule.enabled || !rule.reflection {
-            continue;
-        }
-        let (_, int_expr) = format_port_forward_ranges(rule);
-        for proto in port_forward_protos(rule.proto) {
-            let _ = writeln!(
-                out,
-                "        meta nfproto ipv4 ct status dnat oifname {lan_set} ip saddr {net_set} ip daddr {} {proto} dport {int_expr} masquerade comment \"hairpin:{}\"",
-                rule.dest_ip, rule.name
-            );
-        }
-    }
-}
-
-fn format_port_forward_ranges(rule: &crabrouter_model::PortForwardRule) -> (String, String) {
-    let ext_expr = match rule.external_port_end {
-        Some(end) if end > rule.external_port => format!("{}-{end}", rule.external_port),
-        _ => rule.external_port.to_string(),
-    };
-    let int_end = match (rule.external_port_end, rule.internal_port_end) {
-        (_, Some(end)) if end > rule.internal_port => Some(end),
-        (Some(ext_end), None) if ext_end > rule.external_port => {
-            rule.internal_port.checked_add(ext_end - rule.external_port)
-        }
-        _ => None,
-    };
-    let int_expr = match int_end {
-        Some(end) => format!("{}-{end}", rule.internal_port),
-        None => rule.internal_port.to_string(),
-    };
-    (ext_expr, int_expr)
-}
-
-fn port_forward_protos(proto: TransportProto) -> Vec<&'static str> {
-    match proto {
-        TransportProto::Tcp => vec!["tcp"],
-        TransportProto::Udp => vec!["udp"],
-        TransportProto::TcpUdp => vec!["tcp", "udp"],
-        TransportProto::Icmp | TransportProto::Any => Vec::new(),
-    }
-}
-
-fn collect_lan_v4_info(cfg: &RouterConfig) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut ifaces = collect_lan_interfaces(cfg);
-    let mut router_ips = Vec::new();
-    let mut nets = Vec::new();
-    for lan in &cfg.lans {
-        if !ifaces.contains(&lan.bridge) {
-            ifaces.push(lan.bridge.clone());
-        }
-        if let Ok(IpNet::V4(v4)) = lan.cidr.parse::<IpNet>() {
-            router_ips.push(v4.addr().to_string());
-            nets.push(v4.trunc().to_string());
-        }
-    }
-    for vlan in &cfg.vlans {
-        if vlan.role == crabrouter_model::InterfaceRole::Lan
-            && let Some(cidr) = vlan.cidr.as_deref()
-            && let Ok(IpNet::V4(v4)) = cidr.parse::<IpNet>()
-        {
-            router_ips.push(v4.addr().to_string());
-            nets.push(v4.trunc().to_string());
-        }
-    }
-    (ifaces, router_ips, nets)
-}
-
 fn upnp_lan_ifaces(cfg: &RouterConfig) -> Vec<String> {
     if !cfg.upnp.lan_interfaces.is_empty() {
         return cfg.upnp.lan_interfaces.clone();
@@ -711,7 +586,7 @@ fn upnp_lan_ifaces(cfg: &RouterConfig) -> Vec<String> {
     collect_lan_interfaces(cfg)
 }
 
-fn format_addr_set(items: &[String]) -> String {
+pub(super) fn format_addr_set(items: &[String]) -> String {
     if items.len() == 1 {
         items[0].clone()
     } else {

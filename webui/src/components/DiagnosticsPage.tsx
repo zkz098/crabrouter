@@ -1,17 +1,8 @@
-import { FitAddon } from "@xterm/addon-fit";
-import { Terminal } from "@xterm/xterm";
-import "@xterm/xterm/css/xterm.css";
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
-import {
-  getLogSnapshot,
-  openLogWebSocket,
-  openTerminalWebSocket,
-  runIperf3,
-  runPing,
-  runTraceroute,
-} from "../api";
+import { getLogSnapshot, openLogWebSocket, runIperf3, runPing, runTraceroute } from "../api";
 import { t } from "../i18n";
 import { GuideBanner, PageHeader, SubTabs } from "./ui/ArgonPrimitives";
+import { WebTerminal } from "./WebTerminal";
 import type { DiagCommandResult } from "../types/DiagCommandResult";
 import type { HardwareHealthSnapshot } from "../types/HardwareHealthSnapshot";
 import type { HealthSeverity } from "../types/HealthSeverity";
@@ -71,46 +62,6 @@ export function DiagnosticsPage(props: Props) {
   const [levelFilter, setLevelFilter] = createSignal("ALL");
   const [wsConnected, setWsConnected] = createSignal(false);
 
-  const [ptyConnected, setPtyConnected] = createSignal(false);
-  let termContainerRef: HTMLDivElement | undefined;
-  let termInstance: Terminal | undefined;
-  let fitAddonInstance: FitAddon | undefined;
-  let ptySocket: WebSocket | undefined;
-
-  function connectPtySocket(term: Terminal, fitAddon: FitAddon) {
-    ptySocket?.close();
-    const ws = openTerminalWebSocket();
-    ptySocket = ws;
-
-    ws.onopen = () => {
-      setPtyConnected(true);
-      fitAddon.fit();
-      ws.send(
-        JSON.stringify({
-          type: "resize",
-          cols: term.cols,
-          rows: term.rows,
-        }),
-      );
-    };
-    ws.onmessage = (evt) => {
-      term.write(String(evt.data));
-    };
-    ws.onclose = () => {
-      setPtyConnected(false);
-    };
-    ws.onerror = () => {
-      setPtyConnected(false);
-    };
-  }
-
-  function reconnectTerminal() {
-    if (termInstance && fitAddonInstance) {
-      termInstance.clear();
-      connectPtySocket(termInstance, fitAddonInstance);
-    }
-  }
-
   onMount(() => {
     void getLogSnapshot()
       .then((initial) => setLogs(initial))
@@ -130,56 +81,6 @@ export function DiagnosticsPage(props: Props) {
         // ignore malformed frames
       }
     };
-
-    if (termContainerRef) {
-      const term = new Terminal({
-        cursorBlink: true,
-        fontFamily:
-          '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-        fontSize: 12,
-        rows: 22,
-        theme: {
-          background: "#0a0a0a",
-          foreground: "#ededed",
-          cursor: "#0070f3",
-        },
-      });
-      const fitAddon = new FitAddon();
-      term.loadAddon(fitAddon);
-      term.open(termContainerRef);
-      fitAddon.fit();
-
-      termInstance = term;
-      fitAddonInstance = fitAddon;
-
-      const dataDisp = term.onData((data) => {
-        if (ptySocket && ptySocket.readyState === WebSocket.OPEN) {
-          ptySocket.send(JSON.stringify({ type: "input", data }));
-        }
-      });
-
-      const handleResize = () => {
-        fitAddon.fit();
-        if (ptySocket && ptySocket.readyState === WebSocket.OPEN) {
-          ptySocket.send(
-            JSON.stringify({
-              type: "resize",
-              cols: term.cols,
-              rows: term.rows,
-            }),
-          );
-        }
-      };
-      window.addEventListener("resize", handleResize);
-      connectPtySocket(term, fitAddon);
-
-      onCleanup(() => {
-        window.removeEventListener("resize", handleResize);
-        dataDisp.dispose();
-        ptySocket?.close();
-        term.dispose();
-      });
-    }
 
     onCleanup(() => ws.close());
   });
@@ -406,34 +307,7 @@ export function DiagnosticsPage(props: Props) {
       </Show>
 
       <Show when={diagTab() === "tty"}>
-        {/* Section 2: Interactive Web Terminal */}
-        <section class={SECTION_CLS}>
-          <div class="mb-3.5 flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-2">
-              <h2 class="text-sm font-medium text-[#171717] dark:text-[#ededed]">
-                {t("diagPtyTitle")}
-              </h2>
-              <span
-                class={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${
-                  ptyConnected()
-                    ? "border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-                    : "border-zinc-500/20 bg-zinc-500/10 text-zinc-600 dark:text-zinc-400"
-                }`}
-              >
-                {ptyConnected() ? t("diagPtyConnected") : t("diagPtyDisconnected")}
-              </span>
-            </div>
-            <button type="button" onClick={reconnectTerminal} class={BTN_OUTLINE}>
-              {t("diagPtyReconnect")}
-            </button>
-          </div>
-          <div
-            ref={(el) => {
-              termContainerRef = el;
-            }}
-            class="overflow-hidden rounded-xl border border-[#eaeaea] dark:border-[#262626] bg-[#0a0a0a] p-2.5"
-          />
-        </section>
+        <WebTerminal />
       </Show>
 
       <Show when={diagTab() === "net"}>

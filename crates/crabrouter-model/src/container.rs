@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::Path;
 
 use ipnet::IpNet;
@@ -135,19 +134,9 @@ impl ContainerConfig {
 
         validate_abs_clean_path(&self.storage_root, "containers.storage_root")?;
 
-        let forbidden_roots: HashSet<&str> = [
-            "/",
-            "/etc",
-            "/usr",
-            "/boot",
-            "/var",
-            "/var/lib/crabrouter",
-            "/proc",
-            "/sys",
-            "/dev",
-        ]
-        .into_iter()
-        .collect();
+        let forbidden_prefixes = [
+            "/etc", "/usr", "/boot", "/proc", "/sys", "/dev", "/run", "/root",
+        ];
 
         for root in &self.allowed_volume_roots {
             validate_abs_clean_path(root, "containers.allowed_volume_roots")?;
@@ -157,7 +146,15 @@ impl ContainerConfig {
             } else {
                 normalized
             };
-            if forbidden_roots.contains(normalized) {
+            let is_crabrouter_volumes = normalized == "/var/lib/crabrouter/volumes"
+                || normalized.starts_with("/var/lib/crabrouter/volumes/");
+            let under_crabrouter = (normalized == "/var/lib/crabrouter"
+                || normalized.starts_with("/var/lib/crabrouter/"))
+                && !is_crabrouter_volumes;
+            let under_forbidden = forbidden_prefixes
+                .iter()
+                .any(|p| normalized == *p || normalized.starts_with(&format!("{p}/")));
+            if matches!(normalized, "/" | "/var") || under_crabrouter || under_forbidden {
                 return Err(ModelError::Validation(format!(
                     "containers.allowed_volume_roots cannot include sensitive system path '{root}'"
                 )));
@@ -165,24 +162,14 @@ impl ContainerConfig {
         }
 
         for iface in &self.bridge_interfaces {
-            let trimmed = iface.trim();
-            if trimmed.is_empty()
-                || trimmed.len() > 15
-                || !trimmed
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '*'))
-            {
-                return Err(ModelError::Validation(format!(
-                    "containers.bridge_interfaces contains invalid pattern '{iface}'"
-                )));
-            }
+            crate::validation::validate_ifname_pattern(iface, "containers.bridge_interfaces")?;
         }
 
         for mirror in &self.registry_mirrors {
             if mirror.is_empty()
                 || mirror
                     .chars()
-                    .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\n' | '\r'))
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\'))
             {
                 return Err(ModelError::Validation(format!(
                     "containers.registry_mirrors contains invalid entry '{mirror}'"
@@ -196,13 +183,15 @@ impl ContainerConfig {
 
 fn validate_abs_clean_path(raw: &str, field: &str) -> Result<()> {
     if !raw.starts_with('/')
-        || raw.chars().any(char::is_whitespace)
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ':' | '"' | '\\'))
         || Path::new(raw)
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(ModelError::Validation(format!(
-            "{field} path '{raw}' must be an absolute path without '..' or whitespace"
+            "{field} path '{raw}' must be an absolute path without '..', ':', quotes, or whitespace"
         )));
     }
     Ok(())

@@ -2,9 +2,9 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
-use crabrouter_model::InterfacePin;
+use crabrouter_model::{InterfacePin, is_valid_mac, validate_ifname};
 
-use crate::Result;
+use crate::{NetError, Result};
 
 /// Discovers physical Ethernet NICs from `/sys/class/net` (requiring a hardware `device` link,
 /// `type == 1` (`ARPHRD_ETHER`), and a valid non-zero MAC) and returns sorted `InterfacePin` entries.
@@ -85,6 +85,15 @@ pub fn sync_interface_pin_files(
     systemd_network_dir: &Path,
     udev_rules_path: &Path,
 ) -> Result<()> {
+    for pin in pins {
+        validate_ifname(&pin.name, "interface_pins.name")?;
+        if !is_valid_mac(&pin.mac) {
+            return Err(NetError::Apply(format!(
+                "invalid interface pin MAC '{}'",
+                pin.mac
+            )));
+        }
+    }
     fs::create_dir_all(systemd_network_dir)?;
     let rendered = render_systemd_link_files(pins);
     let wanted_names: std::collections::HashSet<&str> =

@@ -1,11 +1,15 @@
-use std::net::Ipv6Addr;
+use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv6Addr};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use crabrouter_model::{
     DdnsConfig, DdnsIpVersion, DdnsProvider, DdnsRuntimeStatus, RouterConfig, WanRuntimeState,
+    validate_http_url, validate_identifier, validate_no_control_chars,
 };
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{RwLock, watch};
 
@@ -230,17 +234,73 @@ async fn fetch_public_ip(url: &str, ipv6: bool) -> Option<String> {
     } else {
         cmd.arg("-4");
     }
-    cmd.args(["-fsS", "--max-time", "5", url]);
+    cmd.args([
+        "-fsS",
+        "--max-time",
+        "5",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--",
+        url,
+    ]);
     let out = crate::cmd::run_output_with_timeout(&mut cmd, Duration::from_secs(10), "curl ipify")
         .await
         .ok()?;
     if out.status.success() {
-        let ip = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !ip.is_empty() {
-            return Some(ip);
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let parsed = raw.parse::<IpAddr>().ok()?;
+        let family_ok = if ipv6 {
+            parsed.is_ipv6()
+        } else {
+            parsed.is_ipv4()
+        };
+        if family_ok {
+            return Some(parsed.to_string());
         }
     }
     None
+}
+
+fn validate_external_ddns_url(raw: &str) -> Result<String> {
+    validate_http_url(raw, "ddns.url", false)?;
+    let trimmed = raw.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or("");
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_part = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(bracketed) = host_part.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_part.split(':').next().unwrap_or("")
+    };
+    let lower = host.to_ascii_lowercase();
+    let is_forbidden_host = lower == "localhost"
+        || lower.ends_with(".localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified() || is_link_local(&ip));
+    if is_forbidden_host {
+        return Err(ServiceError::Render(format!(
+            "DDNS target host '{host}' cannot point to loopback or link-local addresses"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+const fn is_link_local(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+fn escape_curl_config_val(raw: &str) -> Result<String> {
+    validate_no_control_chars(raw, "ddns.curl_config")?;
+    Ok(raw.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Formats the `(url, method, body_opt)` request specification for a DDNS provider.
@@ -258,6 +318,8 @@ pub fn build_ddns_request(
                     "Cloudflare DDNS requires zone_id and record_id".to_string(),
                 ));
             }
+            validate_identifier(zone, "ddns.zone_id")?;
+            validate_identifier(rec, "ddns.record_id")?;
             let url =
                 format!("https://api.cloudflare.com/client/v4/zones/{zone}/dns_records/{rec}");
             let body = serde_json::json!({
@@ -277,7 +339,8 @@ pub fn build_ddns_request(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("https://members.dyndns.org/nic/update");
-            let url = format!("{base}?hostname={}&myip={ip}", ddns.domain);
+            let base = validate_external_ddns_url(base)?;
+            let url = format!("{base}?hostname={}&myip={ip}", ddns.domain.trim());
             Ok((url, "GET", None))
         }
         DdnsProvider::Webhook => {
@@ -288,8 +351,8 @@ pub fn build_ddns_request(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     ServiceError::Render("Webhook DDNS requires webhook_url".to_string())
-                })?
-                .to_string();
+                })?;
+            let url = validate_external_ddns_url(url)?;
             let body = serde_json::json!({
                 "domain": ddns.domain,
                 "ip": ip,
@@ -317,27 +380,53 @@ async fn dispatch_ddns_update(ddns: &DdnsConfig, ip: &str) -> Result<()> {
         return sync_domestic_ddns(ddns, ip).await;
     }
     let (url, method, body_opt) = build_ddns_request(ddns, ip)?;
-    let mut cmd = Command::new("curl");
-    cmd.args(["-fsS", "--max-time", "10", "-X", method]);
-
+    let url = validate_external_ddns_url(&url)?;
+    let mut cfg_stdin = String::new();
     if ddns.provider == DdnsProvider::Cloudflare
         && let Some(tok) = ddns.token.as_deref().filter(|s| !s.is_empty())
     {
-        cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
+        let esc = escape_curl_config_val(tok)?;
+        let _ = writeln!(cfg_stdin, "header = \"Authorization: Bearer {esc}\"");
     } else if ddns.provider == DdnsProvider::DynDns2
         && let (Some(u), Some(p)) = (ddns.username.as_deref(), ddns.token.as_deref())
     {
-        cmd.args(["-u", &format!("{u}:{p}")]);
+        let esc = escape_curl_config_val(&format!("{u}:{p}"))?;
+        let _ = writeln!(cfg_stdin, "user = \"{esc}\"");
     }
 
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsS",
+        "--max-time",
+        "10",
+        "--proto",
+        "=https,http",
+        "--proto-redir",
+        "=https,http",
+        "-X",
+        method,
+    ]);
+    if !cfg_stdin.is_empty() {
+        cmd.args(["--config", "-"]);
+        cmd.stdin(Stdio::piped());
+    }
     if let Some(body) = body_opt {
         cmd.args(["-H", "Content-Type: application/json", "-d", &body]);
     }
-    cmd.arg(&url);
+    cmd.args(["--", &url]);
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
-    let out =
-        crate::cmd::run_output_with_timeout(&mut cmd, Duration::from_secs(15), "curl ddns update")
-            .await?;
+    let mut child = cmd.spawn()?;
+    if !cfg_stdin.is_empty()
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin.write_all(cfg_stdin.as_bytes()).await?;
+    }
+    let out = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .map_err(|_| ServiceError::Orchestration("curl ddns update timed out".to_string()))??;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(ServiceError::Orchestration(format!(

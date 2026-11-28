@@ -491,9 +491,11 @@ dependencies = [
  "crabrouter-net",
  "crabrouter-services",
  "getrandom 0.3.4",
+ "hex",
  "redb",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "toml",
@@ -596,7 +598,6 @@ dependencies = [
  "sha2",
  "tokio",
  "tower",
- "tower-http",
  "tracing",
  "ts-rs",
 ]
@@ -2174,21 +2175,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
-]
-
-[[package]]
-name = "tower-http"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
-dependencies = [
- "bitflags",
- "bytes",
- "http",
- "percent-encoding",
- "pin-project-lite",
- "tower-layer",
- "tower-service",
 ]
 
 [[package]]

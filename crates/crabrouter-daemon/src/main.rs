@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum_server::Handle;
 use axum_server::tls_rustls::RustlsConfig;
 use clap::Parser;
-use crabrouter_core::{ConfigStore, RouterEngine};
+use crabrouter_core::{ConfigStore, RouterEngine, generate_random_token};
 use crabrouter_model::RouterConfig;
 use crabrouter_net::{
     DryRunNetworkBackend, EbpfEngine, LinuxNetworkBackend, NetworkBackend, WanStateObserver,
@@ -17,7 +17,9 @@ use crabrouter_services::{
     SocketContainerBackend, SystemdSupervisor, TlsCertManager, auto_bless_if_tentative,
     spawn_ddns_engine_with_shutdown,
 };
-use crabrouter_web::{AppState, LogHub, build_router, spawn_crabdns_ebpf_bridge_with_shutdown};
+use crabrouter_web::{
+    AppState, LogHub, WsTicketStore, build_router, spawn_crabdns_ebpf_bridge_with_shutdown,
+};
 use ipnet::IpNet;
 use mimalloc::MiMalloc;
 use tokio::net::TcpListener;
@@ -166,6 +168,7 @@ async fn main() -> anyhow::Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("ota"), |p| p.join("ota"));
+    let hook_token = init_hook_token(cli.dry_run)?;
     let app = build_router(AppState {
         engine: Arc::clone(&engine),
         wan_bus,
@@ -181,6 +184,8 @@ async fn main() -> anyhow::Result<()> {
         sysupdate_dir: PathBuf::from("/etc/sysupdate.d"),
         sysext_dir: PathBuf::from("/var/lib/extensions"),
         dry_run: cli.dry_run,
+        hook_token: Some(hook_token),
+        ws_tickets: WsTicketStore::default(),
     });
 
     let shutdown_handle = Handle::new();
@@ -494,16 +499,45 @@ async fn ensure_tls_config(cfg: &RouterConfig, config_path: &Path) -> anyhow::Re
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&cert_path, certified.cert.pem())?;
-        std::fs::write(&key_path, certified.signing_key.serialize_pem())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-        }
+        write_private_key_atomic(&key_path, &certified.signing_key.serialize_pem())?;
         tracing::info!(cert = %cert_path.display(), "generated self-signed TLS certificate for HTTPS WebUI");
     }
 
     Ok(RustlsConfig::from_pem_file(cert_path, key_path).await?)
+}
+
+fn write_private_key_atomic(path: &Path, pem: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("key");
+    let tmp = path.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(pem.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn init_hook_token(dry_run: bool) -> anyhow::Result<String> {
+    let token = generate_random_token()?;
+    if !dry_run {
+        let run_dir = Path::new("/run/crabrouter");
+        std::fs::create_dir_all(run_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(run_dir, std::fs::Permissions::from_mode(0o750));
+        }
+        write_private_key_atomic(&run_dir.join("hook.token"), &format!("{token}\n"))?;
+    }
+    Ok(token)
 }
 
 async fn wait_for_shutdown_signal() {

@@ -13,16 +13,8 @@ const ETHTOOL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Validates an interface name before touching `sysfs` paths or spawning `ethtool`.
 pub fn validate_iface_name(iface: &str) -> Result<&str> {
-    let trimmed = iface.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 15
-        || trimmed.contains('/')
-        || trimmed.contains("..")
-        || trimmed.contains(char::is_whitespace)
-    {
-        return Err(NetError::Apply(format!("invalid interface name '{iface}'")));
-    }
-    Ok(trimmed)
+    crabrouter_model::validate_ifname(iface, "interface")?;
+    Ok(iface.trim())
 }
 
 /// Probes read-only `NIC` driver capabilities via `ethtool` and `sysfs`/`procfs`.

@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -386,7 +387,9 @@ async fn sync_huaweicloud(ddns: &DdnsConfig, ak: &str, sk: &str, ip: &str) -> Re
         "records": [ip],
     })
     .to_string();
+    crabrouter_model::validate_identifier(zone_id, "ddns.zone_id")?;
     if let Some(id) = recordset_id {
+        crabrouter_model::validate_identifier(&id, "ddns.record_id")?;
         call_huaweicloud(
             ak,
             sk,
@@ -432,17 +435,53 @@ async fn exec_curl_json(
     body: Option<&str>,
     label: &str,
 ) -> Result<Value> {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-fsS", "--max-time", "10", "-X", method]);
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    crabrouter_model::validate_http_url(url, "ddns.url", true)?;
+    let mut cfg_stdin = String::new();
     for (k, v) in headers {
-        cmd.args(["-H", &format!("{k}: {v}")]);
+        crabrouter_model::validate_no_control_chars(k, "ddns.header")?;
+        crabrouter_model::validate_no_control_chars(v, "ddns.header")?;
+        let line = format!("{k}: {v}")
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let _ = writeln!(cfg_stdin, "header = \"{line}\"");
+    }
+
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsS",
+        "--max-time",
+        "10",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "-X",
+        method,
+    ]);
+    if !cfg_stdin.is_empty() {
+        cmd.args(["--config", "-"]);
+        cmd.stdin(Stdio::piped());
     }
     if let Some(payload) = body {
         cmd.args(["-d", payload]);
     }
-    cmd.arg(url);
+    cmd.args(["--", url]);
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
-    let out = crate::cmd::run_output_with_timeout(&mut cmd, Duration::from_secs(15), label).await?;
+    let mut child = cmd.spawn()?;
+    if !cfg_stdin.is_empty()
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin.write_all(cfg_stdin.as_bytes()).await?;
+    }
+    let out = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .map_err(|_| ServiceError::Orchestration(format!("{label} timed out")))??;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(ServiceError::Orchestration(format!(

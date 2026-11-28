@@ -26,6 +26,9 @@ pub enum CoreError {
     Auth(String),
 }
 
-pub use db::{ConfigSnapshot, ConfigSnapshotSummary, DailyTrafficRecord, StateDb};
+pub use db::{
+    ConfigSnapshot, ConfigSnapshotSummary, DailyTrafficRecord, PendingMarker, StateDb,
+    generate_random_token,
+};
 pub use store::ConfigStore;
 pub use transaction::{CommitStatus, PendingCommit, RouterEngine};

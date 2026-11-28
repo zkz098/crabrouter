@@ -12,6 +12,7 @@ pub mod network;
 pub mod nic_tuning;
 pub mod sysext;
 pub mod upnp;
+pub mod validation;
 
 pub use app_store::{
     APP_CONTAINER_PREFIX, AppCatalogEntry, AppCategory, AppFieldSpec, AppFieldType,
@@ -20,7 +21,7 @@ pub use app_store::{
 };
 pub use bond::{BondConfig, BondLacpRate, BondMode, BondXmitHashPolicy, validate_bonds};
 pub use config::{
-    DnsIntegrationConfig, RouterConfig, SystemConfig, WireGuardConfig, WireGuardPeer,
+    DnsIntegrationConfig, RouterConfig, SystemConfig, WireGuardConfig, WireGuardPeer, is_valid_mac,
 };
 pub use container::{
     ContainerActionResult, ContainerConfig, ContainerCreateRequest, ContainerImagePullRequest,
@@ -57,3 +58,8 @@ pub use sysext::{
     SysextActionResult, SysextImageStatus, SysextRuntimeStatus, sanitize_sysext_filename,
 };
 pub use upnp::{UpnpConfig, UpnpLeaseEntry};
+pub use validation::{
+    validate_endpoint, validate_host_or_ip, validate_hostname, validate_http_url,
+    validate_identifier, validate_ifname, validate_ifname_pattern, validate_ip_net, validate_label,
+    validate_no_control_chars, validate_socket_addr_str, validate_wg_key_b64,
+};

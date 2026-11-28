@@ -1,9 +1,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, bail};
+use crabrouter_core::ConfigStore;
 use serde::Serialize;
+
+use crate::installer_guard::{ensure_target_safe_to_wipe, validate_version_label};
+
+static MOUNT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const ESP_PARTTYPE_GUID: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
 const LIVE_LABEL_DEV: &str = "/dev/disk/by-label/CRABROUTER_LIVE";
@@ -68,9 +74,30 @@ struct TempMountGuard {
 
 impl TempMountGuard {
     fn mount_device(device: &Path, tag: &str, read_only: bool) -> anyhow::Result<Self> {
-        let mount_point =
-            std::env::temp_dir().join(format!("crabrouter-{tag}-{}", std::process::id()));
-        fs::create_dir_all(&mount_point)?;
+        let base_dir = if Path::new("/run").is_dir() {
+            PathBuf::from("/run/crabrouter-installer")
+        } else {
+            std::env::temp_dir().join("crabrouter-installer")
+        };
+        let mut base_builder = fs::DirBuilder::new();
+        base_builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            base_builder.mode(0o700);
+        }
+        base_builder.create(&base_dir)?;
+
+        let seq = MOUNT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mount_point = base_dir.join(format!("{tag}-{}-{seq}", std::process::id()));
+        let mut dir_builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir_builder.mode(0o700);
+        }
+        dir_builder.create(&mount_point)?;
+
         let mut cmd = Command::new("mount");
         if read_only {
             cmd.args(["-o", "ro"]);
@@ -81,7 +108,7 @@ impl TempMountGuard {
             .status()
             .with_context(|| format!("failed to mount {}", device.display()))?;
         if !status.success() {
-            let _ = fs::remove_dir_all(&mount_point);
+            let _ = fs::remove_dir(&mount_point);
             bail!("mount {} failed with {status}", device.display());
         }
         Ok(Self {
@@ -98,10 +125,27 @@ impl TempMountGuard {
 impl Drop for TempMountGuard {
     fn drop(&mut self) {
         if self.mounted {
-            let _ = Command::new("umount").arg(&self.mount_point).status();
-            self.mounted = false;
+            match Command::new("umount").arg(&self.mount_point).status() {
+                Ok(status) if status.success() => {
+                    self.mounted = false;
+                    let _ = fs::remove_dir(&self.mount_point);
+                }
+                Ok(status) => {
+                    eprintln!(
+                        "warn: umount {} failed ({status}); leaving mountpoint intact",
+                        self.mount_point.display()
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "warn: umount {} error ({err}); leaving mountpoint intact",
+                        self.mount_point.display()
+                    );
+                }
+            }
+        } else {
+            let _ = fs::remove_dir(&self.mount_point);
         }
-        let _ = fs::remove_dir_all(&self.mount_point);
     }
 }
 
@@ -152,7 +196,7 @@ pub fn build_install_plan(opts: &InstallOptions) -> anyhow::Result<InstallPlan> 
     if !target_str.starts_with("/dev/") {
         bail!("target disk must be a /dev/* block device (got {target_str})");
     }
-    let version = resolve_version_label(opts.version.as_deref(), None, opts.uki_image.as_deref());
+    let version = resolve_version_label(opts.version.as_deref(), None, opts.uki_image.as_deref())?;
     let uki_entry_name = format_boot_assessment_uki_name(&version);
     let steps = vec![
         format!(
@@ -271,38 +315,15 @@ fn validate_install_prerequisites(plan: &InstallPlan, assume_yes: bool) -> anyho
             plan.repart_dir.display()
         );
     }
-    if let Some(seed) = plan.seed_config.as_deref()
-        && !seed.exists()
-    {
-        bail!("seed config {} does not exist", seed.display());
+    if let Some(seed) = plan.seed_config.as_deref() {
+        if !seed.exists() {
+            bail!("seed config {} does not exist", seed.display());
+        }
+        ConfigStore::new(seed)
+            .load_readonly()
+            .with_context(|| format!("invalid seed config {}", seed.display()))?;
     }
-    ensure_target_not_mounted(&plan.target)
-}
-
-fn ensure_target_not_mounted(target: &Path) -> anyhow::Result<()> {
-    let output = Command::new("lsblk")
-        .args(["-nrpo", "MOUNTPOINT"])
-        .arg(target)
-        .output();
-    let Ok(out) = output else {
-        return Ok(());
-    };
-    if !out.status.success() {
-        return Ok(());
-    }
-    let mounts: Vec<&str> = std::str::from_utf8(&out.stdout)
-        .unwrap_or("")
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    if !mounts.is_empty() {
-        bail!(
-            "refusing to wipe {}: active mount points detected ({})",
-            target.display(),
-            mounts.join(", ")
-        );
-    }
+    ensure_target_safe_to_wipe(&plan.target)?;
     Ok(())
 }
 
@@ -360,7 +381,7 @@ fn resolve_install_artifacts(
         plan.explicit_version.as_deref(),
         discovered_version.as_deref(),
         Some(uki.as_path()),
-    );
+    )?;
     Ok((root, uki, version, live_guard))
 }
 
@@ -634,12 +655,12 @@ fn resolve_version_label(
     explicit: Option<&str>,
     media_version: Option<&str>,
     uki_path: Option<&Path>,
-) -> String {
+) -> anyhow::Result<String> {
     if let Some(v) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return v.to_string();
+        return validate_version_label(v);
     }
     if let Some(v) = media_version.map(str::trim).filter(|s| !s.is_empty()) {
-        return v.to_string();
+        return validate_version_label(v);
     }
     if let Some(stem) = uki_path
         .and_then(|p| p.file_stem())
@@ -648,10 +669,10 @@ fn resolve_version_label(
     {
         let ver = rest.split('+').next().unwrap_or("").trim();
         if !ver.is_empty() {
-            return ver.to_string();
+            return validate_version_label(ver);
         }
     }
-    env!("CARGO_PKG_VERSION").to_string()
+    validate_version_label(env!("CARGO_PKG_VERSION"))
 }
 
 #[cfg(test)]

@@ -1,16 +1,32 @@
 use std::path::Path;
 use std::process::Stdio;
 
+use axum::Json;
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{State, WebSocketUpgrade};
-use axum::http::HeaderMap;
-use axum::response::Response;
-use serde::Deserialize;
+use axum::extract::{Query, State, WebSocketUpgrade};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+use tokio::sync::{Semaphore, SemaphorePermit};
+use ts_rs::TS;
 
 use crate::AppState;
-use crate::api::{ApiError, require_auth_if_initialized};
+use crate::api::{ApiError, ErrorBody, require_auth_if_initialized, validate_ws_origin};
+
+static PTY_SEMAPHORE: Semaphore = Semaphore::const_new(4);
+
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct TerminalTicketResponse {
+    pub ticket: String,
+}
+
+#[derive(Deserialize)]
+pub struct TerminalWsQuery {
+    pub ticket: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -19,16 +35,56 @@ enum TerminalClientFrame {
     Resize { cols: u16, rows: u16 },
 }
 
+pub async fn issue_terminal_ticket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<TerminalTicketResponse>, ApiError> {
+    require_auth_if_initialized(&state, &headers)?;
+    let ticket = state.ws_tickets.issue()?;
+    Ok(Json(TerminalTicketResponse { ticket }))
+}
+
 pub async fn terminal_ws(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<TerminalWsQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     require_auth_if_initialized(&state, &headers)?;
-    Ok(ws.on_upgrade(handle_terminal_ws))
+    if let Err(resp) = validate_ws_origin(&headers) {
+        return Ok(*resp);
+    }
+    let Some(ticket) = query.ticket.as_deref() else {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "missing WebSocket terminal ticket".to_string(),
+            }),
+        )
+            .into_response());
+    };
+    if !state.ws_tickets.consume(ticket) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "invalid or expired WebSocket terminal ticket".to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let Ok(pty_permit) = PTY_SEMAPHORE.try_acquire() else {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ErrorBody {
+                error: "maximum concurrent PTY sessions reached".to_string(),
+            }),
+        )
+            .into_response());
+    };
+    Ok(ws.on_upgrade(move |socket| handle_terminal_ws(socket, pty_permit)))
 }
 
-async fn handle_terminal_ws(mut socket: WebSocket) {
+async fn handle_terminal_ws(mut socket: WebSocket, _permit: SemaphorePermit<'static>) {
     let mut child = match spawn_pty_shell() {
         Ok(c) => c,
         Err(err) => {

@@ -83,14 +83,14 @@ struct {
 } DOMAIN_POLICY_LPM_V6 SEC(".maps");
 
 struct {
-    __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+    __uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
     __uint(max_entries, 8192);
     __type(key, struct stats_key);
     __type(value, struct traffic_counters);
 } FLOW_STATS SEC(".maps");
 
 struct {
-    __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+    __uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
     __uint(max_entries, 8192);
     __type(key, struct stats_key_v6);
     __type(value, struct traffic_counters);
@@ -255,9 +255,8 @@ static __always_inline int try_fast_fwd_v4(struct __sk_buff *skb)
     if (rc != BPF_FIB_LKUP_RET_SUCCESS || fib.ifindex == skb->ingress_ifindex)
         return TC_ACT_OK;
 
-    __u16 old_ttl_proto = ((__u16)ip->ttl << 8) | ip->protocol;
-    __u16 new_ttl_proto = ((__u16)(ip->ttl - 1) << 8) | ip->protocol;
-    ip->ttl -= 1;
+    __u16 old_ttl_proto = bpf_htons(((__u16)ip->ttl << 8) | ip->protocol);
+    __u16 new_ttl_proto = bpf_htons(((__u16)(ip->ttl - 1) << 8) | ip->protocol);
     bpf_l3_csum_replace(skb, sizeof(struct ethhdr) + 10, old_ttl_proto, new_ttl_proto, 2);
 
     data = (void *)(long)skb->data;
@@ -265,6 +264,10 @@ static __always_inline int try_fast_fwd_v4(struct __sk_buff *skb)
     eth = data;
     if ((void *)(eth + 1) > data_end)
         return TC_ACT_OK;
+    ip = (void *)(eth + 1);
+    if ((void *)(ip + 1) > data_end)
+        return TC_ACT_OK;
+    ip->ttl -= 1;
     __builtin_memcpy(eth->h_dest, fib.dmac, 6);
     __builtin_memcpy(eth->h_source, fib.smac, 6);
     inc_fast_fwd();
@@ -332,7 +335,8 @@ int crabrouter_tcx_ingress(struct __sk_buff *skb)
             }
         }
         record_stats_v4(saddr, tag_id, (__u64)skb->len, 1);
-        return try_fast_fwd_v4(skb);
+        (void)try_fast_fwd_v4;
+        return TC_ACT_OK;
     }
 
     if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {
@@ -352,7 +356,8 @@ int crabrouter_tcx_ingress(struct __sk_buff *skb)
             }
         }
         record_stats_v6(ip6->saddr.in6_u.u6_addr8, tag_id, (__u64)skb->len, 1);
-        return try_fast_fwd_v6(skb);
+        (void)try_fast_fwd_v6;
+        return TC_ACT_OK;
     }
 
     return TC_ACT_OK;

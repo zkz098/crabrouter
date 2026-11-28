@@ -1,17 +1,20 @@
 mod auth;
+mod diag;
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{ConnectInfo, Extension, Path as AxumPath, State, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Extension, Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-pub use auth::{ApiError, ErrorBody, require_auth_if_initialized};
-use auth::{extract_token, require_loopback_or_auth, session_cookie_header};
+pub use auth::{
+    ApiError, ErrorBody, WsTicketStore, require_auth_if_initialized, strict_auth_middleware,
+    validate_ws_origin,
+};
+use auth::{extract_token, require_internal_hook_or_auth, session_cookie_header};
 use crabrouter_core::{CommitStatus, ConfigSnapshotSummary, CoreError};
 use crabrouter_model::{
     ConntrackEntry, ConntrackKillRequest, DhcpLeaseEntry, EbpfRuntimeStatus,
@@ -31,12 +34,14 @@ use crabrouter_services::{
     render_miniupnpd_conf, render_ndppd_conf, render_registries_conf, render_udpxy_env,
     render_wg_quick_conf,
 };
+pub use diag::{
+    DiagCommandResult, Iperf3Request, PingRequest, TracerouteRequest, diag_iperf3,
+    diag_logs_snapshot, diag_logs_ws, diag_ping, diag_traceroute,
+};
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 use ts_rs::TS;
 
 use crate::AppState;
-use crate::logs::LogEvent;
 
 #[derive(Serialize, TS)]
 #[ts(export)]
@@ -115,37 +120,6 @@ pub struct WireGuardKeypairResponse {
     pub public_key: String,
 }
 
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct PingRequest {
-    pub host: String,
-    pub count: Option<u8>,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct TracerouteRequest {
-    pub host: String,
-}
-
-#[derive(Deserialize, TS)]
-#[ts(export)]
-pub struct Iperf3Request {
-    pub server: String,
-    pub port: Option<u16>,
-    pub duration_secs: Option<u8>,
-    pub reverse: Option<bool>,
-}
-
-#[derive(Serialize, TS)]
-#[ts(export)]
-pub struct DiagCommandResult {
-    pub ok: bool,
-    pub command: String,
-    pub exit_code: Option<i32>,
-    pub output: String,
-}
-
 pub async fn health() -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok".to_string(),
@@ -174,6 +148,7 @@ pub async fn setup_status_with_headers(
 
 pub async fn setup_init(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<SetupInitRequest>,
 ) -> Result<Response, ApiError> {
     if state.engine.db().is_initialized()? {
@@ -188,10 +163,16 @@ pub async fn setup_init(
     cfg.lans = vec![req.lan];
     cfg.validate()?;
 
-    state
-        .engine
-        .db()
-        .set_admin_credentials(&req.admin_username, &req.admin_password)?;
+    let engine_for_creds = Arc::clone(&state.engine);
+    let admin_user = req.admin_username.clone();
+    let admin_pass = req.admin_password.clone();
+    tokio::task::spawn_blocking(move || {
+        engine_for_creds
+            .db()
+            .set_admin_credentials(&admin_user, &admin_pass)
+    })
+    .await
+    .map_err(|e| CoreError::Auth(e.to_string()))??;
 
     state.engine.begin_commit(cfg).await?;
     state.engine.confirm_commit().await?;
@@ -202,7 +183,7 @@ pub async fn setup_init(
         username: req.admin_username,
     };
     let mut resp = Json(body).into_response();
-    if let Ok(cookie_val) = session_cookie_header(&token).parse() {
+    if let Ok(cookie_val) = session_cookie_header(&token, &headers).parse() {
         resp.headers_mut().insert(header::SET_COOKIE, cookie_val);
     }
     Ok(resp)
@@ -210,9 +191,12 @@ pub async fn setup_init(
 
 pub async fn auth_login(
     State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Response, ApiError> {
-    if let Err(retry_after) = crate::rate_limit::check_login_allowed(&req.username) {
+    let rate_key = crate::rate_limit::make_login_key(peer.map(|Extension(c)| c.0), &req.username);
+    if let Err(retry_after) = crate::rate_limit::check_login_allowed(&rate_key) {
         return Ok((
             StatusCode::TOO_MANY_REQUESTS,
             Json(ErrorBody {
@@ -221,17 +205,24 @@ pub async fn auth_login(
         )
             .into_response());
     }
-    let token = match state
-        .engine
-        .db()
-        .verify_login_and_issue_token(&req.username, &req.password)
-    {
+    let engine_for_auth = Arc::clone(&state.engine);
+    let user = req.username.clone();
+    let pass = req.password.clone();
+    let auth_res = tokio::task::spawn_blocking(move || {
+        engine_for_auth
+            .db()
+            .verify_login_and_issue_token(&user, &pass)
+    })
+    .await
+    .map_err(|e| CoreError::Auth(e.to_string()))?;
+
+    let token = match auth_res {
         Ok(tok) => {
-            crate::rate_limit::clear_login_failures(&req.username);
+            crate::rate_limit::clear_login_failures(&rate_key);
             tok
         }
         Err(err) => {
-            crate::rate_limit::record_login_failure(&req.username);
+            crate::rate_limit::record_login_failure(&rate_key);
             return Err(err.into());
         }
     };
@@ -240,7 +231,7 @@ pub async fn auth_login(
         username: req.username,
     };
     let mut resp = Json(body).into_response();
-    if let Ok(cookie_val) = session_cookie_header(&token).parse() {
+    if let Ok(cookie_val) = session_cookie_header(&token, &headers).parse() {
         resp.headers_mut().insert(header::SET_COOKIE, cookie_val);
     }
     Ok(resp)
@@ -254,7 +245,9 @@ pub async fn auth_logout(
         let _ = state.engine.db().revoke_session_token(&tok);
     }
     let mut resp = StatusCode::NO_CONTENT.into_response();
-    if let Ok(cookie_val) = "crabrouter_session=; Path=/; HttpOnly; Max-Age=0".parse() {
+    if let Ok(cookie_val) =
+        "crabrouter_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0".parse()
+    {
         resp.headers_mut().insert(header::SET_COOKIE, cookie_val);
     }
     Ok(resp)
@@ -268,27 +261,15 @@ pub async fn status(
     Ok(Json(state.engine.status().await))
 }
 
-pub async fn interfaces() -> Result<Json<Vec<HostInterfaceSnapshot>>, (StatusCode, Json<ErrorBody>)>
-{
-    tokio::task::spawn_blocking(read_host_interfaces)
+pub async fn interfaces(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<HostInterfaceSnapshot>>, ApiError> {
+    require_auth_if_initialized(&state, &headers)?;
+    let list = tokio::task::spawn_blocking(read_host_interfaces)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorBody {
-                    error: e.to_string(),
-                }),
-            )
-        })?
-        .map(Json)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorBody {
-                    error: e.to_string(),
-                }),
-            )
-        })
+        .map_err(|e| CoreError::Transaction(e.to_string()))??;
+    Ok(Json(list))
 }
 
 pub async fn wan_status(
@@ -350,11 +331,10 @@ pub async fn ebpf_status(
 
 pub async fn ingest_ebpf_dns_event(
     State(state): State<AppState>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(req): Json<EbpfDnsEventRequest>,
 ) -> Result<Json<EbpfDnsIngestResponse>, ApiError> {
-    require_loopback_or_auth(&state, peer, &headers)?;
+    require_internal_hook_or_auth(&state, &headers)?;
     let cfg = state.engine.active_config();
     let inserted = state
         .ebpf
@@ -365,11 +345,10 @@ pub async fn ingest_ebpf_dns_event(
 
 pub async fn ingest_wan_event(
     State(state): State<AppState>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(event): Json<WanLeaseEvent>,
 ) -> Result<StatusCode, ApiError> {
-    require_loopback_or_auth(&state, peer, &headers)?;
+    require_internal_hook_or_auth(&state, &headers)?;
     state.wan_bus.emit(event).await;
     Ok(StatusCode::ACCEPTED)
 }
@@ -379,7 +358,16 @@ pub async fn get_config(
     headers: HeaderMap,
 ) -> Result<Json<RouterConfig>, ApiError> {
     require_auth_if_initialized(&state, &headers)?;
-    Ok(Json((*state.engine.active_config()).clone()))
+    let mut cfg = (*state.engine.active_config()).clone();
+    if !state.engine.db().is_initialized()? {
+        for wan in &mut cfg.wans {
+            wan.pppoe_password = None;
+        }
+        cfg.wireguard.private_key = None;
+        cfg.ddns.token = None;
+        cfg.crowdsec.enroll_key = None;
+    }
+    Ok(Json(cfg))
 }
 
 pub async fn preview_rendered(
@@ -569,183 +557,6 @@ pub async fn service_statuses(
     Ok(Json(state.engine.service_statuses().await?))
 }
 
-pub async fn diag_ping(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<PingRequest>,
-) -> Result<Json<DiagCommandResult>, ApiError> {
-    require_auth_if_initialized(&state, &headers)?;
-    let host = validate_diag_host(&req.host)?;
-    let count = req.count.unwrap_or(4).clamp(1, 10);
-    let count_str = count.to_string();
-    let cmd_str = format!("ping -c {count_str} -W 2 {host}");
-    let res = run_diag_command("ping", &["-c", &count_str, "-W", "2", &host], &cmd_str).await;
-    Ok(Json(res))
-}
-
-pub async fn diag_traceroute(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<TracerouteRequest>,
-) -> Result<Json<DiagCommandResult>, ApiError> {
-    require_auth_if_initialized(&state, &headers)?;
-    let host = validate_diag_host(&req.host)?;
-    let cmd_str = format!("traceroute -n -w 2 -m 15 {host}");
-    let first = run_diag_command(
-        "traceroute",
-        &["-n", "-w", "2", "-m", "15", &host],
-        &cmd_str,
-    )
-    .await;
-    if first.exit_code.is_none() && first.output.contains("No such file") {
-        let fallback_cmd = format!("tracepath -n {host}");
-        return Ok(Json(
-            run_diag_command("tracepath", &["-n", &host], &fallback_cmd).await,
-        ));
-    }
-    Ok(Json(first))
-}
-
-pub async fn diag_iperf3(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<Iperf3Request>,
-) -> Result<Json<DiagCommandResult>, ApiError> {
-    require_auth_if_initialized(&state, &headers)?;
-    let server = validate_diag_host(&req.server)?;
-    let port = req.port.unwrap_or(5201);
-    let duration = req.duration_secs.unwrap_or(5).clamp(1, 30);
-    let port_s = port.to_string();
-    let dur_s = duration.to_string();
-    let mut args = vec![
-        "-c",
-        server.as_str(),
-        "-p",
-        port_s.as_str(),
-        "-t",
-        dur_s.as_str(),
-    ];
-    if req.reverse.unwrap_or(false) {
-        args.push("-R");
-    }
-    let cmd_str = format!("iperf3 {}", args.join(" "));
-    let res = run_diag_command("iperf3", &args, &cmd_str).await;
-    Ok(Json(res))
-}
-
-pub async fn diag_logs_snapshot(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<Vec<LogEvent>>, ApiError> {
-    require_auth_if_initialized(&state, &headers)?;
-    Ok(Json(state.logs.snapshot()))
-}
-
-pub async fn diag_logs_ws(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
-) -> Result<Response, ApiError> {
-    require_auth_if_initialized(&state, &headers)?;
-    Ok(ws.on_upgrade(move |socket| handle_log_ws(socket, state)))
-}
-
-async fn handle_log_ws(mut socket: WebSocket, state: AppState) {
-    for entry in state.logs.snapshot() {
-        if let Ok(json) = serde_json::to_string(&entry)
-            && socket.send(Message::Text(json.into())).await.is_err()
-        {
-            return;
-        }
-    }
-
-    let mut rx = state.logs.subscribe();
-    loop {
-        tokio::select! {
-            recv = rx.recv() => {
-                if !forward_log_broadcast(&mut socket, recv).await {
-                    break;
-                }
-            }
-            msg = socket.recv() => {
-                if msg.is_none() || matches!(msg, Some(Ok(Message::Close(_)) | Err(_))) {
-                    break;
-                }
-            }
-        }
-    }
-}
-
-async fn forward_log_broadcast(
-    socket: &mut WebSocket,
-    recv: Result<LogEvent, tokio::sync::broadcast::error::RecvError>,
-) -> bool {
-    match recv {
-        Ok(entry) => {
-            if let Ok(json) = serde_json::to_string(&entry)
-                && socket.send(Message::Text(json.into())).await.is_err()
-            {
-                return false;
-            }
-            true
-        }
-        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
-        Err(tokio::sync::broadcast::error::RecvError::Closed) => false,
-    }
-}
-
-fn validate_diag_host(raw: &str) -> Result<String, ApiError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 253
-        || trimmed.starts_with('-')
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
-    {
-        return Err(ApiError(CoreError::Transaction(format!(
-            "invalid diagnostic target host '{trimmed}'"
-        ))));
-    }
-    Ok(trimmed.to_string())
-}
-
-async fn run_diag_command(bin: &str, args: &[&str], display_cmd: &str) -> DiagCommandResult {
-    let mut cmd = Command::new(bin);
-    cmd.args(args).kill_on_drop(true);
-    let fut = cmd.output();
-    match tokio::time::timeout(Duration::from_secs(35), fut).await {
-        Ok(Ok(out)) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
-                (false, false) => format!("{stdout}\n{stderr}"),
-                (false, true) => stdout.into_owned(),
-                (true, false) => stderr.into_owned(),
-                (true, true) => "(no output)".to_string(),
-            };
-            DiagCommandResult {
-                ok: out.status.success(),
-                command: display_cmd.to_string(),
-                exit_code: out.status.code(),
-                output: combined,
-            }
-        }
-        Ok(Err(err)) => DiagCommandResult {
-            ok: false,
-            command: display_cmd.to_string(),
-            exit_code: None,
-            output: format!("failed to execute {bin}: {err}"),
-        },
-        Err(_) => DiagCommandResult {
-            ok: false,
-            command: display_cmd.to_string(),
-            exit_code: None,
-            output: format!("command timed out after 35s: {display_cmd}"),
-        },
-    }
-}
-
 pub async fn send_wol(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -758,7 +569,8 @@ pub async fn send_wol(
     Ok(Json(res))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, TS)]
+#[ts(export)]
 pub struct RedialWanResponse {
     pub ok: bool,
     pub wan_name: String,

@@ -34,6 +34,7 @@ fn renders_multi_wan_weighted_mangle_rules() {
     let nft = render_nftables_ruleset(&cfg);
     assert!(nft.contains("chain mangle_prerouting"));
     assert!(nft.contains("ct mark != 0 meta mark set ct mark return"));
+    assert!(nft.contains("meta mark != 0 ct mark set meta mark return"));
     assert!(
         nft.contains("jhash ip saddr mod 4 map { 0 : 0x1065, 1 : 0x1066, 2 : 0x1066, 3 : 0x1066 }")
     );
@@ -94,20 +95,27 @@ fn renders_nat_loopback_upnp_and_ipv6_relay_rules() {
     assert!(nft.contains("udp dport { 1900, 5351 } accept comment \"upnp-natpmp-pcp\""));
     assert!(nft.contains("meta l4proto ipv6-icmp accept comment \"ipv6-relay-ndp\""));
     assert!(nft.contains(
-        "iifname \"br-lan\" ip daddr != 192.168.10.1 fib daddr type local tcp dport 8443 dnat to 192.168.10.20:443 comment \"hairpin:web-srv\""
+        "meta nfproto ipv4 iifname \"br-lan\" ip daddr != 192.168.10.1 fib daddr type local tcp dport 8443 dnat ip to 192.168.10.20:443 comment \"hairpin:web-srv\""
     ));
     assert!(nft.contains(
         "meta nfproto ipv4 ct status dnat oifname \"br-lan\" ip saddr 192.168.10.0/24 ip daddr 192.168.10.20 tcp dport 443 masquerade comment \"hairpin:web-srv\""
     ));
-    assert!(
-        nft.contains("tcp dport 8000-8010 dnat to 192.168.10.30:9000-9010 comment \"game-range\"")
-    );
-    assert!(
-        nft.contains("udp dport 8000-8010 dnat to 192.168.10.30:9000-9010 comment \"game-range\"")
-    );
+    assert!(nft.contains(
+        "meta nfproto ipv4 iifname { \"eth0\", \"ppp0\" } tcp dport 8000-8010 dnat ip to 192.168.10.30:9000-9010 comment \"game-range\""
+    ));
+    assert!(nft.contains(
+        "meta nfproto ipv4 iifname { \"eth0\", \"ppp0\" } udp dport 8000-8010 dnat ip to 192.168.10.30:9000-9010 comment \"game-range\""
+    ));
     assert!(nft.contains(
         "meta nfproto ipv4 ct status dnat oifname \"br-lan\" ip saddr 192.168.10.0/24 ip daddr 192.168.10.30 tcp dport 9000-9010 masquerade comment \"hairpin:game-range\""
     ));
+    let fwd_start = nft.find("chain forward {").expect("forward chain");
+    let fwd_slice = &nft[fwd_start..];
+    let dnat_pos = fwd_slice
+        .find("ct status dnat accept")
+        .expect("dnat accept");
+    let wan_drop_pos = fwd_slice.find("comment \"zone:wan\"").expect("zone:wan");
+    assert!(dnat_pos < wan_drop_pos);
 }
 
 #[test]
@@ -120,11 +128,14 @@ fn renders_container_firewall_and_multi_wan_rules_when_enabled() {
     assert!(nft.contains(
         "iifname \"podman*\" meta l4proto { tcp, udp } th dport { 53, 5355 } accept comment \"container-dns\""
     ));
-    assert!(
-        nft.contains("iifname \"podman*\" oifname \"podman*\" accept comment \"container-intra\"")
-    );
     assert!(nft.contains(
-        "iifname \"podman*\" oifname { \"eth0\", \"ppp0\" } accept comment \"container-to-wan\""
+        "iifname \"podman*\" iifname != \"br-lan\" oifname \"br-lan\" drop comment \"container-deny-lan\""
+    ));
+    assert!(nft.contains(
+        "iifname \"podman*\" iifname != \"br-lan\" oifname \"podman*\" oifname != \"br-lan\" accept comment \"container-intra\""
+    ));
+    assert!(nft.contains(
+        "iifname \"podman*\" iifname != \"br-lan\" oifname { \"eth0\", \"ppp0\" } accept comment \"container-to-wan\""
     ));
     assert!(!nft.contains("container-to-lan"));
     assert!(nft.contains("iifname != \"br-lan\" return"));
@@ -138,6 +149,56 @@ fn renders_container_firewall_and_multi_wan_rules_when_enabled() {
             .contains("iifname \"podman*\" oifname \"br-lan\" accept comment \"container-to-lan\"")
     );
     assert!(nft_lan.contains("iifname != { \"br-lan\", \"podman*\" } return"));
+}
+
+#[test]
+fn scopes_wireguard_forward_out_and_docker_isolation() {
+    let mut cfg = RouterConfig::default();
+    cfg.wireguard.enabled = true;
+    cfg.containers.enabled = true;
+    cfg.containers.runtime = crabrouter_model::ContainerRuntimeKind::Docker;
+    cfg.containers.bridge_interfaces.clear();
+    cfg.firewall.port_forwards.push(PortForwardRule {
+        name: "equal-range".to_string(),
+        enabled: true,
+        proto: TransportProto::Tcp,
+        src_zone: "wan".to_string(),
+        external_port: 5000,
+        external_port_end: Some(5010),
+        dest_ip: "192.168.10.50".to_string(),
+        internal_port: 5000,
+        internal_port_end: Some(5010),
+        reflection: false,
+    });
+    let nft = render_nftables_ruleset_with_options::<std::collections::hash_map::RandomState>(
+        &cfg, None, false,
+    );
+    assert!(
+        nft.contains("iifname \"br-lan\" oifname \"wg0\" accept comment \"wireguard-fwd-out\"")
+    );
+    assert!(!nft.contains("\n        oifname \"wg0\" accept"));
+    assert!(nft.contains("tcp dport 5000-5010 dnat ip to 192.168.10.50 comment \"equal-range\""));
+    assert!(nft.contains("iifname { \"docker0\", \"br-*\" } iifname != \"br-lan\" oifname \"br-lan\" drop comment \"container-deny-lan\""));
+
+    if let Ok(mut child) = std::process::Command::new("unshare")
+        .args(["--user", "--net", "--map-root-user", "nft", "-c", "-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        use std::io::Write;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(nft.as_bytes());
+        }
+        let out = child.wait_with_output().expect("nft check");
+        assert!(
+            out.status.success(),
+            "nft -c -f - failed:\n{}\n--- ruleset ---\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            nft
+        );
+    }
 }
 
 #[test]

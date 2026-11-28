@@ -5,12 +5,12 @@ use std::time::Duration;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderName, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use crabrouter_core::RouterEngine;
 use crabrouter_model::RouterConfig;
 use crabrouter_net::EbpfEngine;
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Limited};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
@@ -87,8 +87,7 @@ async fn fetch_local_json(
         .map_err(|e| format!("crabdns unreachable: {e}"))?;
 
     let status = resp.status();
-    let bytes = resp
-        .into_body()
+    let bytes = Limited::new(resp.into_body(), 2 * 1024 * 1024)
         .collect()
         .await
         .map_err(|e| format!("read crabdns body failed: {e}"))?
@@ -127,7 +126,7 @@ pub async fn proxy_crabdns(
     })?;
 
     *req.uri_mut() = target_uri;
-    req.headers_mut().remove(hyper::header::HOST);
+    strip_proxy_sensitive_headers(req.headers_mut());
 
     let client = http_client();
     match tokio::time::timeout(Duration::from_secs(15), client.request(req)).await {
@@ -141,6 +140,24 @@ pub async fn proxy_crabdns(
         )
             .into_response()),
         Err(_) => Ok((StatusCode::GATEWAY_TIMEOUT, "crabdns proxy timed out").into_response()),
+    }
+}
+
+fn strip_proxy_sensitive_headers(headers: &mut HeaderMap) {
+    for name in [
+        header::HOST,
+        header::COOKIE,
+        header::AUTHORIZATION,
+        header::PROXY_AUTHORIZATION,
+        header::PROXY_AUTHENTICATE,
+        header::CONNECTION,
+        header::TRANSFER_ENCODING,
+        header::UPGRADE,
+        header::TE,
+        header::TRAILER,
+        HeaderName::from_static("keep-alive"),
+    ] {
+        headers.remove(name);
     }
 }
 

@@ -13,7 +13,7 @@ use crabrouter_services::{ContainerAction, ServiceError};
 use serde::Deserialize;
 
 use crate::AppState;
-use crate::api::{ApiError, require_auth_if_initialized};
+use crate::api::{ApiError, require_auth_if_initialized, validate_ws_origin};
 
 #[derive(Debug, Deserialize)]
 pub struct ListContainersQuery {
@@ -190,6 +190,9 @@ pub async fn container_logs_ws(
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     require_auth_if_initialized(&state, &headers)?;
+    if let Err(resp) = validate_ws_origin(&headers) {
+        return Ok(*resp);
+    }
     let cfg = container_cfg(&state);
     let rx = state
         .containers

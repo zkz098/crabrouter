@@ -4,7 +4,10 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::path::Path;
 
-use crabrouter_model::{DhcpLeaseEntry, InterfaceRole, Ipv6LanMode, RouterConfig};
+use crabrouter_model::{
+    DhcpLeaseEntry, InterfaceRole, Ipv6LanMode, RouterConfig, validate_hostname,
+    validate_identifier, validate_ifname, validate_no_control_chars,
+};
 use ipnet::IpNet;
 
 use crate::{Result, ServiceError};
@@ -57,6 +60,8 @@ pub fn render_dnsmasq_conf(cfg: &RouterConfig) -> Result<String> {
     if !cfg.dns.custom_hosts.is_empty() {
         out.push_str("# Custom static DNS host records\n");
         for entry in &cfg.dns.custom_hosts {
+            validate_no_control_chars(&entry.hostname, "dns.custom_hosts.hostname")?;
+            validate_no_control_chars(&entry.ip, "dns.custom_hosts.ip")?;
             let _ = writeln!(
                 out,
                 "host-record={},{}",
@@ -67,12 +72,15 @@ pub fn render_dnsmasq_conf(cfg: &RouterConfig) -> Result<String> {
         out.push('\n');
     }
 
-    write_vlan_dhcpv4_and_ra(&mut out, cfg);
+    write_vlan_dhcpv4_and_ra(&mut out, cfg)?;
 
     Ok(out)
 }
 
 fn write_lan_section(out: &mut String, lan: &crabrouter_model::LanConfig) -> Result<()> {
+    validate_identifier(&lan.name, "lan.name")?;
+    validate_ifname(&lan.bridge, "lan.bridge")?;
+    validate_hostname(&lan.domain, "lan.domain")?;
     let net: IpNet = lan
         .cidr
         .parse()
@@ -113,6 +121,8 @@ fn write_lan_section(out: &mut String, lan: &crabrouter_model::LanConfig) -> Res
                 lan.name,
             );
             for opt in &lan.custom_options {
+                validate_no_control_chars(&opt.option, "lan.custom_options.option")?;
+                validate_no_control_chars(&opt.value, "lan.custom_options.value")?;
                 let _ = writeln!(
                     out,
                     "dhcp-option=tag:{},{},{}",
@@ -124,12 +134,15 @@ fn write_lan_section(out: &mut String, lan: &crabrouter_model::LanConfig) -> Res
         }
 
         for lease in &lan.static_leases {
+            validate_no_control_chars(&lease.mac, "lan.static_leases.mac")?;
+            validate_no_control_chars(&lease.ip, "lan.static_leases.ip")?;
             let host = lease
                 .hostname
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(h) = host {
+                validate_hostname(h, "lan.static_leases.hostname")?;
                 let _ = writeln!(out, "dhcp-host={},{},{}", lease.mac, lease.ip, h);
             } else {
                 let _ = writeln!(out, "dhcp-host={},{}", lease.mac, lease.ip);
@@ -179,11 +192,12 @@ fn write_lan_ipv6_ra(
     );
 }
 
-fn write_vlan_dhcpv4_and_ra(out: &mut String, cfg: &RouterConfig) {
+fn write_vlan_dhcpv4_and_ra(out: &mut String, cfg: &RouterConfig) -> Result<()> {
     for vlan in &cfg.vlans {
         if vlan.role != InterfaceRole::Lan {
             continue;
         }
+        validate_ifname(&vlan.parent, "vlan.parent")?;
         let ifname = format!("{}.{}", vlan.parent, vlan.id);
         let iface_emitted = write_single_vlan_dhcpv4(out, vlan, &ifname);
 
@@ -203,6 +217,7 @@ fn write_vlan_dhcpv4_and_ra(out: &mut String, cfg: &RouterConfig) {
             out.push('\n');
         }
     }
+    Ok(())
 }
 
 fn write_single_vlan_dhcpv4(

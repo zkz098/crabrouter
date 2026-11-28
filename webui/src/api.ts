@@ -66,6 +66,14 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
+async function postJson<T>(url: string, body: unknown): Promise<T> {
+  return fetchJson<T>(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
 export function getSetupStatus(): Promise<SetupStatusResponse> {
   return fetchJson<SetupStatusResponse>("/api/setup/status");
 }
@@ -163,10 +171,7 @@ export function getInstalledApps(): Promise<InstalledApp[]> {
 }
 
 export function installApp(req: AppInstallRequest): Promise<ContainerActionResult> {
-  return fetchJson<ContainerActionResult>("/api/apps/install", {
-    method: "POST",
-    body: JSON.stringify(req),
-  });
+  return postJson<ContainerActionResult>("/api/apps/install", req);
 }
 
 export function startApp(id: string): Promise<ContainerActionResult> {
@@ -332,9 +337,15 @@ export function getHardwareHealth(): Promise<HardwareHealthSnapshot> {
   return fetchJson<HardwareHealthSnapshot>("/api/hardware/health");
 }
 
-export function openTerminalWebSocket(): WebSocket {
+export function requestTerminalTicket(): Promise<{ ticket: string }> {
+  return fetchJson<{ ticket: string }>("/api/terminal/ticket", { method: "POST" });
+}
+
+export function openTerminalWebSocket(ticket: string): WebSocket {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return new WebSocket(`${proto}//${window.location.host}/api/terminal/ws`);
+  return new WebSocket(
+    `${proto}//${window.location.host}/api/terminal/ws?ticket=${encodeURIComponent(ticket)}`,
+  );
 }
 
 export function openLogWebSocket(): WebSocket {

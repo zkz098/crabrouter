@@ -51,7 +51,12 @@ import type { SystemMetricsSnapshot } from "./types/SystemMetricsSnapshot";
 
 export default function App() {
   const [setupStatus, { refetch: refetchSetup }] = createResource(getSetupStatus);
-  const [interfaces, { refetch: refetchIfaces }] = createResource(getInterfaces);
+  const canQueryInterfaces = () =>
+    Boolean(setupStatus() && (!setupStatus()!.initialized || setupStatus()!.authenticated));
+  const [interfaces, { refetch: refetchIfaces }] = createResource(
+    canQueryInterfaces,
+    getInterfaces,
+  );
 
   const isReady = () => Boolean(setupStatus()?.initialized && setupStatus()?.authenticated);
 

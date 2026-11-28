@@ -8,9 +8,20 @@ use chrono::{DateTime, Duration, Utc};
 use crabrouter_model::WanRuntimeState;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
 use crate::{CoreError, Result};
+
+pub fn generate_random_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| CoreError::Auth(format!("rng failed: {e}")))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn hash_session_token(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
 
 const ADMIN_TABLE: TableDefinition<&str, &str> = TableDefinition::new("admin");
 const PENDING_TABLE: TableDefinition<&str, &str> = TableDefinition::new("pending_commit");
@@ -83,8 +94,18 @@ impl StateDb {
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let db = Database::create(path).map_err(|e| CoreError::Db(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         let state = Self { db };
         state.init_tables()?;
         Ok(state)
@@ -135,9 +156,14 @@ impl StateDb {
     }
 
     pub fn set_admin_credentials(&self, username: &str, password: &str) -> Result<()> {
-        if username.trim().is_empty() || password.len() < 6 {
+        if username.trim().is_empty()
+            || password.len() < 6
+            || password.len() > 128
+            || password.trim().is_empty()
+        {
             return Err(CoreError::Auth(
-                "username cannot be empty and password must be at least 6 characters".to_string(),
+                "username cannot be empty and password must be 6..=128 non-whitespace characters"
+                    .to_string(),
             ));
         }
         let mut salt_bytes = [0u8; 16];
@@ -167,12 +193,28 @@ impl StateDb {
             table
                 .insert(ADMIN_KEY, encoded.as_str())
                 .map_err(|e| CoreError::Db(e.to_string()))?;
+
+            // Revoke all existing sessions on credential change.
+            let mut sessions = txn
+                .open_table(SESSIONS_TABLE)
+                .map_err(|e| CoreError::Db(e.to_string()))?;
+            let keys: Vec<String> = sessions
+                .iter()
+                .map_err(|e| CoreError::Db(e.to_string()))?
+                .filter_map(|item| item.ok().map(|(k, _)| k.value().to_string()))
+                .collect();
+            for key in keys {
+                let _ = sessions.remove(key.as_str());
+            }
         }
         txn.commit().map_err(|e| CoreError::Db(e.to_string()))?;
         Ok(())
     }
 
     pub fn verify_login_and_issue_token(&self, username: &str, password: &str) -> Result<String> {
+        if password.len() > 128 {
+            return Err(CoreError::Auth("invalid username or password".to_string()));
+        }
         let rec: AdminRecord = {
             let txn = self
                 .db
@@ -190,25 +232,26 @@ impl StateDb {
             serde_json::from_str(raw.value()).map_err(|e| CoreError::Db(e.to_string()))?
         };
 
-        if rec.username != username.trim() {
-            return Err(CoreError::Auth("invalid username or password".to_string()));
-        }
         let parsed = PasswordHash::new(&rec.password_hash)
             .map_err(|e| CoreError::Auth(format!("stored password hash invalid: {e}")))?;
-        Argon2::default()
+        let verify_ok = Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
-            .map_err(|_| CoreError::Auth("invalid username or password".to_string()))?;
+            .is_ok();
+        let user_ok = rec.username == username.trim();
+        if !(verify_ok && user_ok) {
+            return Err(CoreError::Auth("invalid username or password".to_string()));
+        }
 
         self.issue_session_token(&rec.username)
     }
 
     pub fn issue_session_token(&self, username: &str) -> Result<String> {
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).map_err(|e| CoreError::Auth(format!("rng failed: {e}")))?;
-        let token = URL_SAFE_NO_PAD.encode(bytes);
+        let token = generate_random_token()?;
+        let token_hash = hash_session_token(&token);
+        let now = Utc::now();
         let session = SessionRecord {
             username: username.to_string(),
-            expires_at: Utc::now() + Duration::days(7),
+            expires_at: now + Duration::days(7),
         };
         let encoded = serde_json::to_string(&session).map_err(|e| CoreError::Db(e.to_string()))?;
 
@@ -220,8 +263,24 @@ impl StateDb {
             let mut table = txn
                 .open_table(SESSIONS_TABLE)
                 .map_err(|e| CoreError::Db(e.to_string()))?;
+            let expired_keys: Vec<String> = table
+                .iter()
+                .map_err(|e| CoreError::Db(e.to_string()))?
+                .filter_map(|item| {
+                    let (k, v) = item.ok()?;
+                    let parsed = serde_json::from_str::<SessionRecord>(v.value()).ok();
+                    if parsed.is_none_or(|s| s.expires_at <= now) {
+                        Some(k.value().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for k in expired_keys {
+                let _ = table.remove(k.as_str());
+            }
             table
-                .insert(token.as_str(), encoded.as_str())
+                .insert(token_hash.as_str(), encoded.as_str())
                 .map_err(|e| CoreError::Db(e.to_string()))?;
         }
         txn.commit().map_err(|e| CoreError::Db(e.to_string()))?;
@@ -229,6 +288,7 @@ impl StateDb {
     }
 
     pub fn verify_session_token(&self, token: &str) -> Result<bool> {
+        let token_hash = hash_session_token(token);
         let txn = self
             .db
             .begin_read()
@@ -236,7 +296,10 @@ impl StateDb {
         let table = txn
             .open_table(SESSIONS_TABLE)
             .map_err(|e| CoreError::Db(e.to_string()))?;
-        let Some(raw) = table.get(token).map_err(|e| CoreError::Db(e.to_string()))? else {
+        let Some(raw) = table
+            .get(token_hash.as_str())
+            .map_err(|e| CoreError::Db(e.to_string()))?
+        else {
             return Ok(false);
         };
         let rec: SessionRecord =
@@ -245,6 +308,7 @@ impl StateDb {
     }
 
     pub fn revoke_session_token(&self, token: &str) -> Result<()> {
+        let token_hash = hash_session_token(token);
         let txn = self
             .db
             .begin_write()
@@ -254,7 +318,7 @@ impl StateDb {
                 .open_table(SESSIONS_TABLE)
                 .map_err(|e| CoreError::Db(e.to_string()))?;
             let _ = table
-                .remove(token)
+                .remove(token_hash.as_str())
                 .map_err(|e| CoreError::Db(e.to_string()))?;
         }
         txn.commit().map_err(|e| CoreError::Db(e.to_string()))?;

@@ -79,6 +79,43 @@ pub fn sanitize_ota_filename(raw: &str) -> Result<String> {
     Ok(base.to_string())
 }
 
+/// Validates an OTA transfer source against INI directive injection, whitespace, or arbitrary local paths.
+pub fn validate_ota_source(source: &str, ota_dir: &Path) -> Result<String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ServiceError::Render(format!(
+            "invalid OTA source '{source}'"
+        )));
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        crabrouter_model::validate_http_url(trimmed, "ota.source_url", false)?;
+        return Ok(trimmed.to_string());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ServiceError::Render(format!(
+            "OTA local source '{source}' must be a clean absolute path inside {}",
+            ota_dir.display()
+        )));
+    }
+    let canonical_base = std::fs::canonicalize(ota_dir).unwrap_or_else(|_| ota_dir.to_path_buf());
+    let canonical_src = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !canonical_src.starts_with(&canonical_base) && !path.starts_with(ota_dir) {
+        return Err(ServiceError::Render(format!(
+            "OTA local source '{source}' must stay under {}",
+            ota_dir.display()
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Renders a `systemd-sysupdate` `10-root.transfer` definition for either remote HTTPS (`url-file`)
 /// or local staged OTA images (`regular-file`).
 pub fn render_sysupdate_root_transfer(source: &str, match_pattern: Option<&str>) -> String {
@@ -288,6 +325,10 @@ pub async fn check_ota_updates(
     source_url: &str,
     dry_run: bool,
 ) -> Result<OtaCommandResult> {
+    let trimmed_source = source_url.trim();
+    if !trimmed_source.is_empty() {
+        validate_ota_source(trimmed_source, ota_dir)?;
+    }
     let staged = list_staged_images(ota_dir);
     if dry_run {
         let mut details = format!("dry-run: configured OTA source = {source_url}\n");
@@ -360,7 +401,8 @@ pub async fn apply_ota_update(
         let dir_str = ota_dir.to_string_lossy().to_string();
         (dir_str, Some(safe))
     } else {
-        (source_url.to_string(), None)
+        let valid = validate_ota_source(source_url, ota_dir)?;
+        (valid, None)
     };
 
     let transfer_root = render_sysupdate_root_transfer(&resolved_source, match_pattern.as_deref());

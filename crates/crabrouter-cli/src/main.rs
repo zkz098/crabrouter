@@ -1,4 +1,5 @@
 mod installer;
+mod installer_guard;
 
 use std::path::{Path, PathBuf};
 

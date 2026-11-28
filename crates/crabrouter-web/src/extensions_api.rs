@@ -1,3 +1,7 @@
+use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Duration;
+
 use axum::Json;
 use axum::extract::{Multipart, Path as AxumPath, State};
 use axum::http::HeaderMap;
@@ -11,9 +15,14 @@ use crabrouter_services::{
     remove_sysext_image, toggle_catalog_app, uninstall_catalog_app, unmerge_sysext,
 };
 use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
 
 use crate::AppState;
 use crate::api::{ApiError, require_auth_if_initialized};
+
+const MAX_SYSEXT_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const MIN_SYSEXT_FREE_BYTES: u64 = 128 * 1024 * 1024;
+static SYSEXT_UPLOAD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn map_svc_err(err: ServiceError) -> ApiError {
     match err {
@@ -118,11 +127,21 @@ pub async fn sysext_upload(
     mut multipart: Multipart,
 ) -> Result<Json<SysextActionResult>, ApiError> {
     require_auth_if_initialized(&state, &headers)?;
+    let _upload_guard = SYSEXT_UPLOAD_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .try_lock()
+        .map_err(|_| {
+            ApiError(CoreError::Transaction(
+                "another sysext upload is already in progress".to_string(),
+            ))
+        })?;
+
     tokio::fs::create_dir_all(&state.sysext_dir)
         .await
         .map_err(|e| ApiError(CoreError::Io(e)))?;
+    ensure_sysext_disk_space(&state.sysext_dir).await?;
 
-    while let Some(mut field) = multipart
+    while let Some(field) = multipart
         .next_field()
         .await
         .map_err(|e| ApiError(CoreError::Transaction(format!("multipart error: {e}"))))?
@@ -132,24 +151,7 @@ pub async fn sysext_upload(
         };
         let filename = sanitize_sysext_filename(&raw_name)
             .map_err(|e| ApiError(CoreError::Transaction(e.to_string())))?;
-        let target = state.sysext_dir.join(&filename);
-        let tmp = state.sysext_dir.join(format!("{filename}.tmp"));
-        let mut file = tokio::fs::File::create(&tmp)
-            .await
-            .map_err(|e| ApiError(CoreError::Io(e)))?;
-        while let Some(chunk) = field
-            .chunk()
-            .await
-            .map_err(|e| ApiError(CoreError::Transaction(format!("upload chunk error: {e}"))))?
-        {
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| ApiError(CoreError::Io(e)))?;
-        }
-        file.flush().await.map_err(|e| ApiError(CoreError::Io(e)))?;
-        tokio::fs::rename(&tmp, &target)
-            .await
-            .map_err(|e| ApiError(CoreError::Io(e)))?;
+        stream_sysext_field_to_disk(&state.sysext_dir, &filename, field).await?;
         return Ok(Json(SysextActionResult {
             ok: true,
             action: "upload".to_string(),
@@ -160,6 +162,79 @@ pub async fn sysext_upload(
     Err(ApiError(CoreError::Transaction(
         "no .raw extension file found in multipart upload".to_string(),
     )))
+}
+
+async fn ensure_sysext_disk_space(sysext_dir: &Path) -> Result<(), ApiError> {
+    let mut cmd = Command::new("df");
+    cmd.args(["-B1", "--output=avail"])
+        .arg(sysext_dir)
+        .kill_on_drop(true);
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await else {
+        return Ok(());
+    };
+    if !out.status.success() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if let Some(avail) = text
+        .lines()
+        .nth(1)
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && avail < MIN_SYSEXT_FREE_BYTES
+    {
+        return Err(ApiError(CoreError::Transaction(format!(
+            "insufficient disk space for sysext upload ({avail} bytes available)"
+        ))));
+    }
+    Ok(())
+}
+
+async fn stream_sysext_field_to_disk(
+    sysext_dir: &Path,
+    filename: &str,
+    mut field: axum::extract::multipart::Field<'_>,
+) -> Result<(), ApiError> {
+    let target = sysext_dir.join(filename);
+    let tmp = sysext_dir.join(format!(".{filename}.{}.uploading", std::process::id()));
+    let _ = tokio::fs::remove_file(&tmp).await;
+    let mut file = tokio::fs::File::create(&tmp)
+        .await
+        .map_err(|e| ApiError(CoreError::Io(e)))?;
+    let mut total_bytes = 0_u64;
+
+    loop {
+        let chunk = match field.chunk().await {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(ApiError(CoreError::Transaction(format!(
+                    "upload chunk error: {err}"
+                ))));
+            }
+        };
+        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+        if total_bytes > MAX_SYSEXT_UPLOAD_BYTES {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(ApiError(CoreError::Transaction(format!(
+                "sysext image exceeds maximum allowed size ({MAX_SYSEXT_UPLOAD_BYTES} bytes)"
+            ))));
+        }
+        if let Err(err) = file.write_all(&chunk).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(ApiError(CoreError::Io(err)));
+        }
+    }
+
+    if let Err(err) = file.sync_all().await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(ApiError(CoreError::Io(err)));
+    }
+    if let Err(err) = tokio::fs::rename(&tmp, &target).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(ApiError(CoreError::Io(err)));
+    }
+    Ok(())
 }
 
 /// Runs `systemd-sysext refresh` to activate uploaded extensions.

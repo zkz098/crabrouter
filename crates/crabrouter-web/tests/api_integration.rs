@@ -15,7 +15,7 @@ use crabrouter_net::{
 use crabrouter_services::{
     CrowdSecManager, DdnsManager, DryRunContainerBackend, DryRunSupervisor, TlsCertManager,
 };
-use crabrouter_web::{AppState, LogHub, build_router};
+use crabrouter_web::{AppState, LogHub, WsTicketStore, build_router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -61,6 +61,8 @@ async fn setup_test_app() -> (Router, PathBuf) {
         sysupdate_dir: dir.join("sysupdate.d"),
         sysext_dir: dir.join("extensions"),
         dry_run: true,
+        hook_token: Some("test-hook-secret".to_string()),
+        ws_tickets: WsTicketStore::default(),
     });
     (app, dir)
 }
@@ -96,6 +98,23 @@ async fn req_json(
     (status, json_val)
 }
 
+async fn assert_pre_init_requires_auth(app: &Router) {
+    for (method, path, body) in [
+        ("GET", "/api/containers", None),
+        ("GET", "/api/ota/status", None),
+        ("POST", "/api/sysext/refresh", None),
+        ("POST", "/api/terminal/ticket", None),
+        ("POST", "/api/config/commit", Some(json!({}))),
+    ] {
+        let (code, _) = req_json(app, method, path, None, body).await;
+        assert_eq!(
+            code,
+            StatusCode::UNAUTHORIZED,
+            "expected 401 pre-init on {method} {path}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn setup_auth_commit_confirm_and_history_flow() {
     let (app, dir) = setup_test_app().await;
@@ -108,50 +127,35 @@ async fn setup_auth_commit_confirm_and_history_flow() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(setup["initialized"], false);
 
-    // Initialize admin account via setup/init
-    let (_, cfg) = req_json(&app, "GET", "/api/config", None, None).await;
-    let init_cfg: RouterConfig = serde_json::from_value(cfg).expect("parse config");
-    let (st, init_resp) = req_json(
-        &app,
-        "POST",
-        "/api/setup/init",
-        None,
-        Some(json!({
-            "admin_username": "admin",
-            "admin_password": "correct-horse-battery-staple",
-            "hostname": "lab-router",
-            "timezone": "Asia/Shanghai",
-            "wan": init_cfg.wans[0],
-            "lan": init_cfg.lans[0]
-        })),
-    )
-    .await;
+    assert_pre_init_requires_auth(&app).await;
+    let token = init_test_admin(&app).await;
+
+    for path in ["/api/config", "/api/interfaces"] {
+        let (st, _) = req_json(&app, "GET", path, None, None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let (st, _) = req_json(&app, "GET", path, Some(&token), None).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (st, ticket_resp) =
+        req_json(&app, "POST", "/api/terminal/ticket", Some(&token), None).await;
     assert_eq!(st, StatusCode::OK);
-    let token = init_resp["token"].as_str().expect("token").to_string();
+    assert!(
+        ticket_resp["ticket"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty())
+    );
 
-    // Protected endpoints require auth after init
-    let (st, _) = req_json(&app, "GET", "/api/config", None, None).await;
-    assert_eq!(st, StatusCode::UNAUTHORIZED);
-
-    let (st, _) = req_json(&app, "GET", "/api/config", Some(&token), None).await;
-    assert_eq!(st, StatusCode::OK);
-
-    // Login with password
     let (st, login_resp) = req_json(
         &app,
         "POST",
         "/api/auth/login",
         None,
-        Some(json!({
-            "username": "admin",
-            "password": "correct-horse-battery-staple"
-        })),
+        Some(json!({ "username": "admin", "password": "correct-horse-battery-staple" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     let token2 = login_resp["token"].as_str().expect("login token");
 
-    // Commit -> Rollback -> Commit -> Confirm
     let (_, cur_cfg_val) = req_json(&app, "GET", "/api/config", Some(token2), None).await;
     let mut next_cfg: RouterConfig = serde_json::from_value(cur_cfg_val).expect("parse cfg");
     next_cfg.system.hostname = "rolled-back-name".to_string();
@@ -164,9 +168,12 @@ async fn setup_auth_commit_confirm_and_history_flow() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-
-    let (st, _) = req_json(&app, "POST", "/api/config/rollback", Some(token2), None).await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        req_json(&app, "POST", "/api/config/rollback", Some(token2), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
 
     next_cfg.system.hostname = "confirmed-name".to_string();
     next_cfg.ebpf.enabled = true;
@@ -184,84 +191,33 @@ async fn setup_auth_commit_confirm_and_history_flow() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-
-    let (st, _) = req_json(&app, "POST", "/api/config/confirm", Some(token2), None).await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        req_json(&app, "POST", "/api/config/confirm", Some(token2), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
 
     let (st, history) = req_json(&app, "GET", "/api/config/history", Some(token2), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_ne!(history.as_array().expect("array").len(), 0);
-
-    let (st, _) = req_json(&app, "GET", "/api/config/preview", Some(token2), None).await;
-    assert_eq!(st, StatusCode::OK);
-
-    let (st, _) = req_json(&app, "POST", "/api/auth/logout", Some(token2), None).await;
-    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(
+        req_json(&app, "GET", "/api/config/preview", Some(token2), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        req_json(&app, "POST", "/api/auth/logout", Some(token2), None)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn multi_wan_ebpf_conntrack_and_status_endpoints() {
-    let (app, dir) = setup_test_app().await;
-
-    // Enable multi-wan and ebpf in config
-    let (_, cur_cfg_val) = req_json(&app, "GET", "/api/config", None, None).await;
-    let mut cfg: RouterConfig = serde_json::from_value(cur_cfg_val).expect("parse cfg");
-    cfg.multi_wan.enabled = true;
-    cfg.ebpf.enabled = true;
-    cfg.ebpf.xdp_guard_enabled = true;
-    cfg.ebpf.domain_rules.push(DomainPolicyRule {
-        domain: "*.openai.com".to_string(),
-        wan_name: "wan".to_string(),
-        tag_id: 3,
-    });
-    cfg.ddns.enabled = true;
-    cfg.ddns.domain = "gw.example.com".to_string();
-    cfg.acme.enabled = true;
-    cfg.acme.domain = "gw.example.com".to_string();
-    cfg.acme.email = "ops@example.com".to_string();
-    let (st, _) = req_json(
-        &app,
-        "POST",
-        "/api/config/commit",
-        None,
-        Some(serde_json::to_value(&cfg).expect("serialize")),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, _) = req_json(&app, "POST", "/api/config/confirm", None, None).await;
-    assert_eq!(st, StatusCode::OK);
-
-    // Multi-WAN probe & status
-    let (st, mw) = req_json(&app, "POST", "/api/wans/multi-wan/probe", None, None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(mw["enabled"], true);
-
-    let (st, _) = req_json(&app, "GET", "/api/wans/multi-wan/status", None, None).await;
-    assert_eq!(st, StatusCode::OK);
-
-    // eBPF DNS event ingestion & status
-    let (st, ingest) = req_json(
-        &app,
-        "POST",
-        "/api/ebpf/dns-event",
-        None,
-        Some(json!({
-            "domain": "api.openai.com",
-            "ips": ["104.18.7.192"],
-            "ttl_secs": 300
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(ingest["inserted"], 1);
-
-    let (st, ebpf_st) = req_json(&app, "GET", "/api/ebpf/status", None, None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(ebpf_st["active_lpm_entries"], 1);
-
-    // Conntrack, WireGuard keypair, Services, OTA, Logs, Static SPA
+async fn assert_core_status_endpoints(app: &Router, token: &str) {
     for (method, path, body) in [
         ("GET", "/api/status", None),
         ("GET", "/api/services/status", None),
@@ -291,9 +247,86 @@ async fn multi_wan_ebpf_conntrack_and_status_endpoints() {
             })),
         ),
     ] {
-        let (code, _) = req_json(&app, method, path, None, body).await;
+        let (code, _) = req_json(app, method, path, Some(token), body).await;
         assert_eq!(code, StatusCode::OK, "failed endpoint {method} {path}");
     }
+}
+
+#[tokio::test]
+async fn multi_wan_ebpf_conntrack_and_status_endpoints() {
+    let (app, dir) = setup_test_app().await;
+    let token = init_test_admin(&app).await;
+
+    let (_, cur_cfg_val) = req_json(&app, "GET", "/api/config", Some(&token), None).await;
+    let mut cfg: RouterConfig = serde_json::from_value(cur_cfg_val).expect("parse cfg");
+    cfg.multi_wan.enabled = true;
+    cfg.ebpf.enabled = true;
+    cfg.ebpf.xdp_guard_enabled = true;
+    cfg.ebpf.domain_rules.push(DomainPolicyRule {
+        domain: "*.openai.com".to_string(),
+        wan_name: "wan".to_string(),
+        tag_id: 3,
+    });
+    cfg.ddns.enabled = true;
+    cfg.ddns.domain = "gw.example.com".to_string();
+    cfg.acme.enabled = true;
+    cfg.acme.domain = "gw.example.com".to_string();
+    cfg.acme.email = "ops@example.com".to_string();
+    let (st, _) = req_json(
+        &app,
+        "POST",
+        "/api/config/commit",
+        Some(&token),
+        Some(serde_json::to_value(&cfg).expect("serialize")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        req_json(&app, "POST", "/api/config/confirm", Some(&token), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let (st, mw) = req_json(
+        &app,
+        "POST",
+        "/api/wans/multi-wan/probe",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mw["enabled"], true);
+    assert_eq!(
+        req_json(
+            &app,
+            "GET",
+            "/api/wans/multi-wan/status",
+            Some(&token),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let (st, ingest) = req_json(
+        &app,
+        "POST",
+        "/api/ebpf/dns-event",
+        Some(&token),
+        Some(json!({ "domain": "api.openai.com", "ips": ["104.18.7.192"], "ttl_secs": 300 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ingest["inserted"], 1);
+
+    let (st, ebpf_st) = req_json(&app, "GET", "/api/ebpf/status", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ebpf_st["active_lpm_entries"], 1);
+
+    assert_core_status_endpoints(&app, &token).await;
 
     let spa_resp = app
         .clone()
@@ -316,6 +349,7 @@ async fn req_json_from_peer(
     uri: &str,
     peer: SocketAddr,
     token: Option<&str>,
+    hook_token: Option<&str>,
     body: Value,
 ) -> StatusCode {
     let mut builder = Request::builder()
@@ -324,6 +358,9 @@ async fn req_json_from_peer(
         .header(header::CONTENT_TYPE, "application/json");
     if let Some(tok) = token {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    if let Some(ht) = hook_token {
+        builder = builder.header("x-crabrouter-hook-token", ht);
     }
     let mut req = builder
         .body(Body::from(body.to_string()))
@@ -362,104 +399,77 @@ async fn init_test_admin(app: &Router) -> String {
 }
 
 #[tokio::test]
-async fn internal_callbacks_require_loopback_or_auth() {
+async fn internal_callbacks_require_hook_token_or_auth() {
     let (app, dir) = setup_test_app().await;
 
     let wan_payload = json!({
-        "source": "dhcpcd",
-        "wan_name": "wan",
-        "device": "eth0",
-        "event": "BOUND",
-        "ip": "203.0.113.10",
-        "gateway": "203.0.113.1",
-        "dns_servers": []
+        "source": "dhcpcd", "wan_name": "wan", "device": "eth0",
+        "event": "BOUND", "ip": "203.0.113.10", "gateway": "203.0.113.1", "dns_servers": []
     });
     let dns_payload = json!({
-        "domain": "api.openai.com",
-        "ips": ["104.18.7.192"],
-        "ttl_secs": 300
+        "domain": "api.openai.com", "ips": ["104.18.7.192"], "ttl_secs": 300
     });
 
     let lan_peer: SocketAddr = "192.168.10.50:54321".parse().expect("lan peer");
     let loopback_v4: SocketAddr = "127.0.0.1:54321".parse().expect("loopback v4");
     let loopback_v6: SocketAddr = "[::1]:54321".parse().expect("loopback v6");
 
-    assert_eq!(
-        req_json_from_peer(
-            &app,
-            "POST",
+    // Loopback without hook token or auth must be rejected (prevents host-networked container spoofing).
+    for (uri, peer, payload) in [
+        ("/api/net/wan-event", loopback_v4, wan_payload.clone()),
+        ("/api/ebpf/dns-event", loopback_v6, dns_payload.clone()),
+    ] {
+        let st = req_json_from_peer(&app, "POST", uri, peer, None, None, payload).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+
+    let token = init_test_admin(&app).await;
+    let ht = Some("test-hook-secret");
+    for (uri, peer, tok, hook, payload, expected) in [
+        (
             "/api/net/wan-event",
             lan_peer,
             None,
-            wan_payload.clone()
-        )
-        .await,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        req_json_from_peer(
-            &app,
-            "POST",
-            "/api/ebpf/dns-event",
-            lan_peer,
             None,
-            dns_payload.clone()
-        )
-        .await,
-        StatusCode::UNAUTHORIZED
-    );
-
-    let token = init_test_admin(&app).await;
-
-    assert_eq!(
-        req_json_from_peer(
-            &app,
-            "POST",
+            wan_payload.clone(),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
             "/api/net/wan-event",
             loopback_v4,
             None,
-            wan_payload.clone()
-        )
-        .await,
-        StatusCode::ACCEPTED
-    );
-    assert_eq!(
-        req_json_from_peer(
-            &app,
-            "POST",
+            ht,
+            wan_payload.clone(),
+            StatusCode::ACCEPTED,
+        ),
+        (
             "/api/ebpf/dns-event",
             loopback_v6,
             None,
-            dns_payload.clone()
-        )
-        .await,
-        StatusCode::OK
-    );
-
-    assert_eq!(
-        req_json_from_peer(
-            &app,
-            "POST",
+            ht,
+            dns_payload.clone(),
+            StatusCode::OK,
+        ),
+        (
             "/api/net/wan-event",
             lan_peer,
-            Some(&token),
-            wan_payload
-        )
-        .await,
-        StatusCode::ACCEPTED
-    );
-    assert_eq!(
-        req_json_from_peer(
-            &app,
-            "POST",
+            Some(token.as_str()),
+            None,
+            wan_payload,
+            StatusCode::ACCEPTED,
+        ),
+        (
             "/api/ebpf/dns-event",
             lan_peer,
-            Some(&token),
-            dns_payload
-        )
-        .await,
-        StatusCode::OK
-    );
+            Some(token.as_str()),
+            None,
+            dns_payload,
+            StatusCode::OK,
+        ),
+    ] {
+        let st = req_json_from_peer(&app, "POST", uri, peer, tok, hook, payload).await;
+        assert_eq!(st, expected, "unexpected status for {uri} from {peer}");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -467,13 +477,14 @@ async fn internal_callbacks_require_loopback_or_auth() {
 #[tokio::test]
 async fn container_api_lifecycle_and_mount_security() {
     let (app, dir) = setup_test_app().await;
+    let token = init_test_admin(&app).await;
 
-    let (st, info) = req_json(&app, "GET", "/api/containers/info", None, None).await;
+    let (st, info) = req_json(&app, "GET", "/api/containers/info", Some(&token), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(info["available"], true);
     assert_eq!(info["runtime"], "podman");
 
-    let (st, list) = req_json(&app, "GET", "/api/containers", None, None).await;
+    let (st, list) = req_json(&app, "GET", "/api/containers", Some(&token), None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(list.as_array().is_some_and(|a| !a.is_empty()));
 
@@ -481,7 +492,7 @@ async fn container_api_lifecycle_and_mount_security() {
         &app,
         "POST",
         "/api/containers",
-        None,
+        Some(&token),
         Some(json!({
             "name": "evil",
             "image": "alpine:latest",
@@ -504,7 +515,7 @@ async fn container_api_lifecycle_and_mount_security() {
         &app,
         "POST",
         "/api/containers",
-        None,
+        Some(&token),
         Some(json!({
             "name": "web-demo",
             "image": "alpine:latest",
@@ -531,7 +542,7 @@ async fn container_api_lifecycle_and_mount_security() {
         &app,
         "POST",
         &format!("/api/containers/{cid}/start"),
-        None,
+        Some(&token),
         None,
     )
     .await;
@@ -541,7 +552,7 @@ async fn container_api_lifecycle_and_mount_security() {
         &app,
         "GET",
         &format!("/api/containers/{cid}/logs?tail=50"),
-        None,
+        Some(&token),
         None,
     )
     .await;
@@ -552,7 +563,7 @@ async fn container_api_lifecycle_and_mount_security() {
         &app,
         "POST",
         &format!("/api/containers/{cid}/stop"),
-        None,
+        Some(&token),
         None,
     )
     .await;
@@ -562,7 +573,7 @@ async fn container_api_lifecycle_and_mount_security() {
         &app,
         "DELETE",
         &format!("/api/containers/{cid}"),
-        None,
+        Some(&token),
         None,
     )
     .await;
@@ -574,18 +585,19 @@ async fn container_api_lifecycle_and_mount_security() {
 #[tokio::test]
 async fn container_api_images_networks_and_volumes() {
     let (app, dir) = setup_test_app().await;
+    let token = init_test_admin(&app).await;
 
     let (st, _) = req_json(
         &app,
         "POST",
         "/api/containers/images/pull",
-        None,
+        Some(&token),
         Some(json!({ "reference": "docker.io/library/busybox:latest" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, imgs) = req_json(&app, "GET", "/api/containers/images", None, None).await;
+    let (st, imgs) = req_json(&app, "GET", "/api/containers/images", Some(&token), None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(imgs.as_array().is_some_and(|a| {
         a.iter()
@@ -596,7 +608,7 @@ async fn container_api_images_networks_and_volumes() {
         &app,
         "POST",
         "/api/containers/networks",
-        None,
+        Some(&token),
         Some(json!({
             "name": "lan-macvlan",
             "driver": "macvlan",
@@ -609,7 +621,7 @@ async fn container_api_images_networks_and_volumes() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, nets) = req_json(&app, "GET", "/api/containers/networks", None, None).await;
+    let (st, nets) = req_json(&app, "GET", "/api/containers/networks", Some(&token), None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(
         nets.as_array()
@@ -620,13 +632,13 @@ async fn container_api_images_networks_and_volumes() {
         &app,
         "DELETE",
         "/api/containers/networks/lan-macvlan",
-        None,
+        Some(&token),
         None,
     )
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, vols) = req_json(&app, "GET", "/api/containers/volumes", None, None).await;
+    let (st, vols) = req_json(&app, "GET", "/api/containers/volumes", Some(&token), None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(
         vols.as_array()
@@ -637,7 +649,7 @@ async fn container_api_images_networks_and_volumes() {
         &app,
         "DELETE",
         "/api/containers/volumes/uptime-kuma-data",
-        None,
+        Some(&token),
         None,
     )
     .await;
