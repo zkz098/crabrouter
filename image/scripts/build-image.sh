@@ -90,7 +90,7 @@ mkdir -p "$EXTRA_BIN" "$REPART_DST"
 install -m 0755 "$REPO_ROOT/target/release/crabrouter-daemon" "$EXTRA_BIN/crabrouterd"
 install -m 0755 "$REPO_ROOT/target/release/crabrouter-cli" "$EXTRA_BIN/crabctl"
 cp "$IMAGE_DIR"/mkosi.repart/*.conf "$REPART_DST/"
-sed -i -E '/^(CopyFiles|ExcludeFiles)=|^Format=squashfs$|^Compression(Level)?=/d' "$REPART_DST/"*.conf
+sed -i -E '/^(CopyFiles|ExcludeFiles)=|^Format=erofs$|^Compression(Level)?=/d' "$REPART_DST/"*.conf
 
 if [[ "${SKIP_CRABDNS:-0}" != "1" ]]; then
   bash "$IMAGE_DIR/scripts/bundle-crabdns.sh"
@@ -105,7 +105,7 @@ else
 fi
 
 if ! command -v mkosi >/dev/null 2>&1; then
-  echo "error: mkosi is not installed. Install mkosi, systemd-container, systemd-ukify, squashfs-tools, and dosfstools." >&2
+  echo "error: mkosi is not installed. Install mkosi, systemd-container, systemd-ukify, erofs-utils, and dosfstools." >&2
   exit 1
 fi
 

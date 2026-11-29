@@ -208,7 +208,7 @@ pub fn build_install_plan(opts: &InstallOptions) -> anyhow::Result<InstallPlan> 
         "Run udevadm settle and resolve ESP, crabrouter_root_a, and crabrouter_state partitions on target disk"
             .to_string(),
         format!(
-            "Write immutable squashfs rootfs to target crabrouter_root_a{}",
+            "Write immutable erofs rootfs to target crabrouter_root_a{}",
             opts.root_image.as_deref().map_or_else(
                 || " (auto-discovered from Live ISO CRABROUTER_LIVE)".to_string(),
                 |p| format!(" (from {})", p.display())
