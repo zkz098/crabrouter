@@ -15,7 +15,6 @@ crabrouter-core.workspace = true
 crabrouter-model.workspace = true
 crabrouter-net.workspace = true
 crabrouter-services.workspace = true
-futures-util.workspace = true
 hex.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
