@@ -193,7 +193,10 @@ impl RouterEngine {
                 error = %err,
                 "apply_runtime failed during begin_commit; executing compensating rollback"
             );
-            if let Err(rb_err) = self.apply_runtime(&previous).await {
+            if let Err(rb_err) = self
+                .apply_runtime_with_retry(&previous, 3, Duration::from_millis(200))
+                .await
+            {
                 tracing::error!(
                     generation,
                     error = %rb_err,
@@ -279,7 +282,13 @@ impl RouterEngine {
             ));
         };
         entry.rollback_task.abort();
-        self.apply_runtime(&entry.previous_config).await?;
+        if let Err(err) = self
+            .apply_runtime_with_retry(&entry.previous_config, 3, Duration::from_millis(200))
+            .await
+        {
+            guard.pending = Some(entry);
+            return Err(err);
+        }
         self.active.store(Arc::new(entry.previous_config));
         self.db.clear_pending_marker()?;
         guard.generation += 1;
@@ -306,11 +315,45 @@ impl RouterEngine {
             generation = target_gen,
             "commit-confirm timeout expired; restoring previous router config"
         );
-        self.apply_runtime(&entry.previous_config).await?;
+        if let Err(err) = self
+            .apply_runtime_with_retry(&entry.previous_config, 3, Duration::from_millis(250))
+            .await
+        {
+            guard.pending = Some(entry);
+            return Err(err);
+        }
         self.active.store(Arc::new(entry.previous_config));
         self.db.clear_pending_marker()?;
         guard.generation += 1;
         Ok(())
+    }
+
+    async fn apply_runtime_with_retry(
+        &self,
+        cfg: &RouterConfig,
+        max_attempts: usize,
+        base_delay: Duration,
+    ) -> Result<()> {
+        let attempts = max_attempts.max(1);
+        for attempt in 1..=attempts {
+            match self.apply_runtime(cfg).await {
+                Ok(()) => return Ok(()),
+                Err(err) if attempt < attempts && is_transient_apply_error(&err) => {
+                    let factor = u32::try_from(1usize << (attempt - 1).min(4)).unwrap_or(16);
+                    let delay = base_delay * factor;
+                    tracing::warn!(
+                        attempt,
+                        max_attempts = attempts,
+                        delay_ms = delay.as_millis(),
+                        error = %err,
+                        "transient apply_runtime failure; retrying with backoff"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("loop always returns on final attempt")
     }
 
     async fn apply_runtime(&self, cfg: &RouterConfig) -> Result<()> {
@@ -331,6 +374,22 @@ impl RouterEngine {
             tracing::warn!(error = %err, "eBPF tc/tcx sync failed during apply_runtime");
         }
         Ok(())
+    }
+}
+
+fn is_transient_apply_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Net(crabrouter_net::NetError::Model(_))
+        | CoreError::Service(
+            crabrouter_services::ServiceError::Model(_)
+            | crabrouter_services::ServiceError::Render(_),
+        )
+        | CoreError::Model(_)
+        | CoreError::Toml(_)
+        | CoreError::Auth(_)
+        | CoreError::Transaction(_)
+        | CoreError::Db(_) => false,
+        CoreError::Net(_) | CoreError::Service(_) | CoreError::Io(_) => true,
     }
 }
 
@@ -616,6 +675,70 @@ mod tests {
         let st = engine.begin_commit(cfg2).await.unwrap();
         assert!(st.pending.is_some());
         assert_eq!(engine.active_config().system.hostname, "gw-2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FlakyRollbackNet {
+        fail_remaining: std::sync::atomic::AtomicUsize,
+    }
+
+    impl NetworkBackend for FlakyRollbackNet {
+        fn apply_network_and_firewall<'a>(
+            &'a self,
+            _cfg: &'a RouterConfig,
+        ) -> crabrouter_net::netlink::BoxFuture<'a, crabrouter_net::Result<()>> {
+            Box::pin(async move {
+                let cur = self
+                    .fail_remaining
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if cur > 0 {
+                    self.fail_remaining
+                        .store(cur - 1, std::sync::atomic::Ordering::SeqCst);
+                    return Err(crabrouter_net::NetError::Apply(
+                        "transient netlink EBUSY".to_string(),
+                    ));
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_retries_transient_error_and_preserves_pending_on_exhaustion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("crabrouter-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ConfigStore::new(dir.join("router.toml"));
+        let net = Arc::new(FlakyRollbackNet {
+            fail_remaining: AtomicUsize::new(0),
+        });
+        let engine = RouterEngine::bootstrap(
+            store,
+            Arc::clone(&net) as Arc<dyn NetworkBackend>,
+            Arc::new(DryRunSupervisor),
+        )
+        .await
+        .unwrap();
+
+        let mut cfg = (*engine.active_config()).clone();
+        cfg.system.hostname = "candidate-gw".to_string();
+        engine.begin_commit(cfg).await.unwrap();
+
+        // Simulate 2 transient failures followed by success on attempt 3.
+        net.fail_remaining.store(2, Ordering::SeqCst);
+        let rolled = engine.rollback_pending().await.unwrap();
+        assert!(rolled.pending.is_none());
+        assert_eq!(engine.active_config().system.hostname, "crabrouter");
+
+        // Now begin another commit and exhaust all 3 rollback attempts -> pending entry is preserved.
+        let mut cfg2 = (*engine.active_config()).clone();
+        cfg2.system.hostname = "candidate-gw-2".to_string();
+        engine.begin_commit(cfg2).await.unwrap();
+        net.fail_remaining.store(5, Ordering::SeqCst);
+        assert!(engine.rollback_pending().await.is_err());
+        assert!(engine.status().await.pending.is_some());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

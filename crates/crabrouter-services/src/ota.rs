@@ -182,6 +182,8 @@ pub fn parse_os_release_version(raw: &str) -> Option<String> {
     fallback_version_id
 }
 
+const ROOT_PARTTYPE_GUID: &str = "4f68bce3-e8cd-4db1-96e7-fbcaf984b709";
+
 pub fn detect_active_slot(cmdline: &str, mounts: &str) -> Option<String> {
     let combined = format!("{cmdline}\n{mounts}");
     if combined.contains("crabrouter_root_a") {
@@ -189,6 +191,46 @@ pub fn detect_active_slot(cmdline: &str, mounts: &str) -> Option<String> {
     }
     if combined.contains("crabrouter_root_b") {
         return Some("B".to_string());
+    }
+    None
+}
+
+/// Resolves the active A/B root slot (`A` or `B`) by matching the mounted `/` device path
+/// against GPT root partitions (`PARTTYPE=4f68bce3-e8cd-4db1-96e7-fbcaf984b709`) in `lsblk -nrpo PATH,PARTTYPE,PARTLABEL`.
+pub fn detect_active_slot_from_lsblk(root_source: &str, lsblk_output: &str) -> Option<String> {
+    let src = root_source.trim();
+    if src.is_empty() {
+        return None;
+    }
+    let mut slot_idx = 0_usize;
+    for line in lsblk_output.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(path) = fields.next() else {
+            continue;
+        };
+        let parttype = fields.next().unwrap_or("");
+        let partlabel = fields.next().unwrap_or("");
+        let is_root_slot = parttype.eq_ignore_ascii_case(ROOT_PARTTYPE_GUID)
+            || partlabel.starts_with("crabrouter_root_")
+            || partlabel == "_empty";
+        if !is_root_slot {
+            continue;
+        }
+        if path == src {
+            let slot = match slot_idx {
+                0 => "A",
+                1 => "B",
+                _ => return None,
+            };
+            if let Some(ver) = partlabel
+                .strip_prefix("crabrouter_root_")
+                .filter(|v| !v.is_empty() && *v != "a" && *v != "b")
+            {
+                return Some(format!("{slot} ({ver})"));
+            }
+            return Some(slot.to_string());
+        }
+        slot_idx += 1;
     }
     None
 }
@@ -245,13 +287,13 @@ pub async fn query_ota_status(ota_dir: &Path, source_url: &str, dry_run: bool) -
         .and_then(|s| parse_os_release_version(&s));
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
-    let active_slot = detect_active_slot(&cmdline, &mounts).or_else(|| {
-        if dry_run {
-            Some("A (dry-run)".to_string())
-        } else {
-            None
-        }
-    });
+    let active_slot = if let Some(slot) = detect_active_slot(&cmdline, &mounts) {
+        Some(slot)
+    } else if dry_run {
+        Some("A (dry-run)".to_string())
+    } else {
+        detect_active_slot_via_block_devs().await
+    };
 
     let boot_assessment = if dry_run {
         "good (dry-run)".to_string()
@@ -272,6 +314,35 @@ pub async fn query_ota_status(ota_dir: &Path, source_url: &str, dry_run: bool) -
         available_versions: Vec::new(),
         dry_run,
     }
+}
+
+async fn detect_active_slot_via_block_devs() -> Option<String> {
+    let mut fm_cmd = Command::new("findmnt");
+    fm_cmd.args(["-n", "-o", "SOURCE", "/"]);
+    let fm_out = crate::cmd::run_output_with_timeout(
+        &mut fm_cmd,
+        std::time::Duration::from_secs(3),
+        "findmnt /",
+    )
+    .await
+    .ok()?;
+    if !fm_out.status.success() {
+        return None;
+    }
+    let root_source = String::from_utf8_lossy(&fm_out.stdout).trim().to_string();
+    let mut ls_cmd = Command::new("lsblk");
+    ls_cmd.args(["-nrpo", "PATH,PARTTYPE,PARTLABEL"]);
+    let ls_out = crate::cmd::run_output_with_timeout(
+        &mut ls_cmd,
+        std::time::Duration::from_secs(3),
+        "lsblk root slots",
+    )
+    .await
+    .ok()?;
+    if !ls_out.status.success() {
+        return None;
+    }
+    detect_active_slot_from_lsblk(&root_source, &String::from_utf8_lossy(&ls_out.stdout))
 }
 
 async fn query_bless_boot_status() -> String {
@@ -569,6 +640,20 @@ mod tests {
         assert_eq!(
             detect_active_slot("root=PARTLABEL=crabrouter_root_b ro", ""),
             Some("B".to_string())
+        );
+        let lsblk = "\
+/dev/nvme0n1p1 c12a7328-f81f-11d2-ba4b-00a0c93ec93b EFI_System
+/dev/nvme0n1p2 4f68bce3-e8cd-4db1-96e7-fbcaf984b709 crabrouter_root_0.1.0
+/dev/nvme0n1p3 4f68bce3-e8cd-4db1-96e7-fbcaf984b709 crabrouter_root_0.2.0
+/dev/nvme0n1p4 4d21b016-b534-45c2-a9fb-5c16e091fd2d crabrouter_state
+";
+        assert_eq!(
+            detect_active_slot_from_lsblk("/dev/nvme0n1p2", lsblk),
+            Some("A (0.1.0)".to_string())
+        );
+        assert_eq!(
+            detect_active_slot_from_lsblk("/dev/nvme0n1p3", lsblk),
+            Some("B (0.2.0)".to_string())
         );
         assert_eq!(
             parse_os_release_version("NAME=Debian\nIMAGE_VERSION=\"0.2.0\"\n"),

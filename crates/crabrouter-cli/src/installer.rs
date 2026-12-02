@@ -7,11 +7,14 @@ use anyhow::{Context, bail};
 use crabrouter_core::ConfigStore;
 use serde::Serialize;
 
-use crate::installer_guard::{ensure_target_safe_to_wipe, validate_version_label};
+use crate::installer_guard::{
+    ensure_target_safe_to_wipe, sync_root_partition_label, validate_version_label,
+};
 
 static MOUNT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const ESP_PARTTYPE_GUID: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+const ROOT_PARTTYPE_GUID: &str = "4f68bce3-e8cd-4db1-96e7-fbcaf984b709";
 const LIVE_LABEL_DEV: &str = "/dev/disk/by-label/CRABROUTER_LIVE";
 const DEFAULT_MEDIA_DIRS: &[&str] = &[
     "/run/crabrouter-live",
@@ -57,6 +60,7 @@ pub struct InstallPlan {
 struct TargetPartitions {
     esp: PathBuf,
     root_a: PathBuf,
+    root_a_partn: Option<u32>,
     state: PathBuf,
 }
 
@@ -274,6 +278,7 @@ pub fn execute_install(plan: &InstallPlan, dry_run: bool, assume_yes: bool) -> a
         parts.root_a.display()
     );
     write_rootfs_image(&root_image, &parts.root_a)?;
+    sync_root_partition_label(&plan.target, parts.root_a_partn, &version)?;
 
     println!(
         "==> 4/5 Installing systemd-boot and UKI ({}) onto {}...",
@@ -471,7 +476,7 @@ fn settle_block_devices(target: &Path) {
 
 fn discover_target_partitions(target: &Path) -> anyhow::Result<TargetPartitions> {
     let output = Command::new("lsblk")
-        .args(["-P", "-o", "PATH,PARTTYPE,PARTLABEL"])
+        .args(["-P", "-o", "PATH,PARTN,PARTTYPE,PARTLABEL"])
         .arg(target)
         .output()
         .context("failed to execute lsblk to inspect target partitions")?;
@@ -489,6 +494,7 @@ fn discover_target_partitions(target: &Path) -> anyhow::Result<TargetPartitions>
 fn parse_target_partitions(lsblk_output: &str, target: &Path) -> anyhow::Result<TargetPartitions> {
     let mut esp = None;
     let mut root_a = None;
+    let mut root_a_partn = None;
     let mut state = None;
 
     for line in lsblk_output.lines() {
@@ -498,6 +504,7 @@ fn parse_target_partitions(lsblk_output: &str, target: &Path) -> anyhow::Result<
         };
         let parttype = pairs.get("PARTTYPE").map_or("", String::as_str);
         let partlabel = pairs.get("PARTLABEL").map_or("", String::as_str);
+        let partn = pairs.get("PARTN").and_then(|s| s.parse::<u32>().ok());
 
         if esp.is_none()
             && (parttype.eq_ignore_ascii_case(ESP_PARTTYPE_GUID)
@@ -505,8 +512,13 @@ fn parse_target_partitions(lsblk_output: &str, target: &Path) -> anyhow::Result<
                 || partlabel.eq_ignore_ascii_case("EFI System Partition"))
         {
             esp = Some(PathBuf::from(path));
-        } else if root_a.is_none() && partlabel == "crabrouter_root_a" {
+        } else if root_a.is_none()
+            && (partlabel == "crabrouter_root_a"
+                || partlabel.starts_with("crabrouter_root_")
+                || (parttype.eq_ignore_ascii_case(ROOT_PARTTYPE_GUID) && partlabel != "_empty"))
+        {
             root_a = Some(PathBuf::from(path));
+            root_a_partn = partn;
         } else if state.is_none() && partlabel == "crabrouter_state" {
             state = Some(PathBuf::from(path));
         }
@@ -516,7 +528,7 @@ fn parse_target_partitions(lsblk_output: &str, target: &Path) -> anyhow::Result<
         .ok_or_else(|| anyhow::anyhow!("ESP partition not found on target {}", target.display()))?;
     let root_a = root_a.ok_or_else(|| {
         anyhow::anyhow!(
-            "PARTLABEL=crabrouter_root_a not found on target {}",
+            "active rootfs partition (PARTLABEL=crabrouter_root_*) not found on target {}",
             target.display()
         )
     })?;
@@ -527,7 +539,12 @@ fn parse_target_partitions(lsblk_output: &str, target: &Path) -> anyhow::Result<
         )
     })?;
 
-    Ok(TargetPartitions { esp, root_a, state })
+    Ok(TargetPartitions {
+        esp,
+        root_a,
+        root_a_partn,
+        state,
+    })
 }
 
 fn parse_lsblk_key_values(line: &str) -> std::collections::HashMap<String, String> {
@@ -721,6 +738,17 @@ PATH="/dev/nvme0n1p4" PARTTYPE="4d21b016-b534-45c2-a9fb-5c16e091fd2d" PARTLABEL=
         assert_eq!(parts.esp, PathBuf::from("/dev/nvme0n1p1"));
         assert_eq!(parts.root_a, PathBuf::from("/dev/nvme0n1p2"));
         assert_eq!(parts.state, PathBuf::from("/dev/nvme0n1p4"));
+
+        let aligned = r#"
+PATH="/dev/nvme0n1" PARTN="" PARTTYPE="" PARTLABEL=""
+PATH="/dev/nvme0n1p1" PARTN="1" PARTTYPE="c12a7328-f81f-11d2-ba4b-00a0c93ec93b" PARTLABEL="EFI System Partition"
+PATH="/dev/nvme0n1p2" PARTN="2" PARTTYPE="4f68bce3-e8cd-4db1-96e7-fbcaf984b709" PARTLABEL="crabrouter_root_0.2.0"
+PATH="/dev/nvme0n1p3" PARTN="3" PARTTYPE="4f68bce3-e8cd-4db1-96e7-fbcaf984b709" PARTLABEL="_empty"
+PATH="/dev/nvme0n1p4" PARTN="4" PARTTYPE="4d21b016-b534-45c2-a9fb-5c16e091fd2d" PARTLABEL="crabrouter_state"
+"#;
+        let parts2 = parse_target_partitions(aligned, Path::new("/dev/nvme0n1")).unwrap();
+        assert_eq!(parts2.root_a, PathBuf::from("/dev/nvme0n1p2"));
+        assert_eq!(parts2.root_a_partn, Some(2));
     }
 
     #[test]

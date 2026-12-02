@@ -3,10 +3,12 @@ import {
   Show,
   Switch,
   createEffect,
+  createMemo,
   createResource,
   createSignal,
   onCleanup,
 } from "solid-js";
+import { createStore, reconcile, unwrap } from "solid-js/store";
 import {
   beginCommit,
   confirmCommit,
@@ -79,9 +81,19 @@ export default function App() {
   const [wsConnected, setWsConnected] = createSignal(false);
   const [tab, setTab] = createSignal<PageTab>("overview");
   const [mobileMenuOpen, setMobileMenuOpen] = createSignal(false);
-  const [draft, setDraft] = createSignal<RouterConfig | null>(null);
+  const [draftStore, setDraftStore] = createStore<{ value: RouterConfig | null }>({
+    value: null,
+  });
   const [busy, setBusy] = createSignal(false);
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
+
+  const updateDraft = (next: RouterConfig | null) => {
+    if (next === null) {
+      setDraftStore("value", null);
+    } else {
+      setDraftStore("value", reconcile(next));
+    }
+  };
 
   createEffect(() => {
     if (!isReady()) {
@@ -106,19 +118,19 @@ export default function App() {
 
   createEffect(() => {
     const cfg = config();
-    if (cfg && !draft()) {
-      setDraft(structuredClone(cfg));
+    if (cfg && !draftStore.value) {
+      updateDraft(structuredClone(cfg));
     }
   });
 
-  const isDirty = () => {
+  const isDirty = createMemo(() => {
     const a = config();
-    const b = draft();
+    const b = draftStore.value;
     if (!a || !b) {
       return false;
     }
-    return JSON.stringify(a) !== JSON.stringify(b);
-  };
+    return JSON.stringify(a) !== JSON.stringify(unwrap(b));
+  });
 
   async function refreshAll() {
     await Promise.all([
@@ -137,19 +149,19 @@ export default function App() {
     ]);
     const latest = config();
     if (latest) {
-      setDraft(structuredClone(latest));
+      updateDraft(structuredClone(latest));
     }
   }
 
   async function handleBeginCommit() {
-    const next = draft();
+    const next = draftStore.value;
     if (!next) {
       return;
     }
     setErrorMsg(null);
     setBusy(true);
     try {
-      await beginCommit(next);
+      await beginCommit(unwrap(next));
       await refetchStatus();
       await refetchPreview();
     } catch (err) {
@@ -201,7 +213,7 @@ export default function App() {
 
   async function handleLogout() {
     await logout();
-    setDraft(null);
+    updateDraft(null);
     await refetchSetup();
   }
 
@@ -235,7 +247,7 @@ export default function App() {
         />
       </Match>
 
-      <Match when={isReady() && draft()}>
+      <Match when={isReady() && draftStore.value}>
         {(activeDraft) => (
           <div class="min-h-screen argon-bg text-[#172b4d] dark:text-[#eef1f6] flex transition-colors">
             <SidebarNav
@@ -261,7 +273,7 @@ export default function App() {
                 onDiscard={() => {
                   const base = config();
                   if (base) {
-                    setDraft(structuredClone(base));
+                    updateDraft(structuredClone(base));
                   }
                 }}
                 onApply={() => void handleBeginCommit()}
@@ -290,7 +302,7 @@ export default function App() {
                         onClick={() => {
                           const base = config();
                           if (base) {
-                            setDraft(structuredClone(base));
+                            updateDraft(structuredClone(base));
                           }
                         }}
                         class="rounded-lg border border-[#e9ecef] dark:border-[#232a3b] bg-white dark:bg-[#131722] px-3 py-1.5 text-xs font-medium text-[#172b4d] dark:text-[#eef1f6] cursor-pointer"
@@ -328,7 +340,7 @@ export default function App() {
                       interfaces={interfaces() ?? []}
                       entries={conntrack() ?? []}
                       onRefresh={() => void refetchConntrack()}
-                      onChange={(next) => setDraft(next)}
+                      onChange={(next) => updateDraft(next)}
                     />
                   </Match>
                   <Match when={tab() === "services"}>
@@ -341,7 +353,7 @@ export default function App() {
                     <SystemSettingsPage
                       config={activeDraft()}
                       history={history() ?? []}
-                      onChangeConfig={(next) => setDraft(next)}
+                      onChangeConfig={(next) => updateDraft(next)}
                       onRestoreHistory={(gen) => void handleRestoreHistory(gen)}
                     />
                   </Match>
@@ -351,7 +363,7 @@ export default function App() {
                       draft={activeDraft()}
                       interfaces={interfaces() ?? []}
                       wanStates={wanStates() ?? []}
-                      onChange={(next) => setDraft(next)}
+                      onChange={(next) => updateDraft(next)}
                     />
                   </Match>
                   <Match when={tab() === "routing"}>
@@ -360,7 +372,7 @@ export default function App() {
                       draft={activeDraft()}
                       interfaces={interfaces() ?? []}
                       wanStates={wanStates() ?? []}
-                      onChange={(next) => setDraft(next)}
+                      onChange={(next) => updateDraft(next)}
                     />
                   </Match>
                   <Match when={tab() === "dns"}>
@@ -369,7 +381,7 @@ export default function App() {
                       draft={activeDraft()}
                       interfaces={interfaces() ?? []}
                       wanStates={wanStates() ?? []}
-                      onChange={(next) => setDraft(next)}
+                      onChange={(next) => updateDraft(next)}
                     />
                   </Match>
                   <Match when={tab() === "qos"}>
@@ -379,40 +391,36 @@ export default function App() {
                       interfaces={interfaces() ?? []}
                       entries={conntrack() ?? []}
                       onRefresh={() => void refetchConntrack()}
-                      onChange={(next) => setDraft(next)}
+                      onChange={(next) => updateDraft(next)}
                     />
                   </Match>
                   <Match when={tab() === "firewall"}>
-                    <FirewallPage draft={activeDraft()} onChange={(next) => setDraft(next)} />
+                    <FirewallPage draft={activeDraft()} onChange={(next) => updateDraft(next)} />
                   </Match>
                   <Match when={tab() === "clients"}>
                     <ClientsWgPage
                       draft={activeDraft()}
                       clients={clients() ?? []}
                       onRefreshClients={() => void refetchClients()}
-                      onChange={(next) => setDraft(next)}
+                      onChange={(next) => updateDraft(next)}
                     />
                   </Match>
                   <Match when={tab() === "extensions"}>
                     <ExtensionsPage
                       draft={activeDraft()}
-                      onEnableContainers={() => {
-                        const next = structuredClone(activeDraft());
-                        next.containers.enabled = true;
-                        setDraft(next);
-                      }}
-                      onUpdateRegistryMirrors={(mirrors) => {
-                        const next = structuredClone(activeDraft());
-                        next.containers.registry_mirrors = mirrors;
-                        setDraft(next);
-                      }}
+                      onEnableContainers={() =>
+                        setDraftStore("value", "containers", "enabled", true)
+                      }
+                      onUpdateRegistryMirrors={(mirrors) =>
+                        setDraftStore("value", "containers", "registry_mirrors", mirrors)
+                      }
                     />
                   </Match>
                   <Match when={tab() === "ota"}>
                     <OtaPage
                       draft={activeDraft()}
                       otaStatus={otaStatus()}
-                      onChange={(next) => setDraft(next)}
+                      onChange={(next) => updateDraft(next)}
                       onRefreshOta={() => void refetchOta()}
                     />
                   </Match>

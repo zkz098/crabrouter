@@ -185,3 +185,31 @@ pub(crate) fn validate_version_label(raw: &str) -> anyhow::Result<String> {
     }
     Ok(clean.to_string())
 }
+
+/// Updates the active slot-A GPT partition label to `crabrouter_root_<version>` so
+/// `systemd-sysupdate` (`MatchPattern=crabrouter_root_@v`) tracks the installed version.
+pub(crate) fn sync_root_partition_label(
+    target: &Path,
+    partn: Option<u32>,
+    version: &str,
+) -> anyhow::Result<()> {
+    let Some(num) = partn else {
+        return Ok(());
+    };
+    let clean = version.trim().trim_start_matches('v');
+    let label = format!("crabrouter_root_{clean}");
+    let status = Command::new("sfdisk")
+        .args(["--part-label"])
+        .arg(target)
+        .arg(num.to_string())
+        .arg(&label)
+        .status()
+        .context("failed to execute sfdisk --part-label")?;
+    if !status.success() {
+        bail!(
+            "sfdisk --part-label {} {num} {label} failed ({status})",
+            target.display()
+        );
+    }
+    Ok(())
+}
